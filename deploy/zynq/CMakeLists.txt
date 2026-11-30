@@ -8,7 +8,10 @@ project(ir_infer CXX)
 set(IRNCNN_BUILD "" CACHE PATH "ncnn ARM build dir (build/ncnn-arm)")
 set(IRNCNN_SRC "" CACHE PATH "ncnn source dir (third_party/ncnn-20261020)")
 
-add_executable(ir_infer ir_infer.cpp decode.cpp pl_dma.cpp pl_path.cpp v4l2_cap.cpp)
+add_executable(ir_infer ir_infer.cpp decode.cpp pl_dma.cpp pl_path.cpp pl_full.cpp v4l2_cap.cpp)
+add_executable(test_pl_full test_pl_full.cpp pl_full.cpp)
+target_link_libraries(test_pl_full PRIVATE pthread)
+target_compile_options(test_pl_full PRIVATE -O2 -std=c++14)
 
 target_include_directories(ir_infer PRIVATE
     "${IRNCNN_SRC}/src"

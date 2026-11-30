@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include "pl_path.h"
+#include "pl_full.h"
 #include "v4l2_cap.h"
 #endif
 
@@ -53,6 +54,9 @@ struct Args {
     bool uio = false;
     bool devmem = false;
     bool pl = false;      // 原始帧走 FPGA 预处理（DMA + 中断）
+    bool pl_full = false; // 整网 63 卷积走 PL 引擎（int8），ARM 只做胶水+尾部；fp32 ncnn 仍是一键回退
+    std::string pl_blob = "/root/conv/pl_blob.bin";
+    std::string pl_ops = "/root/conv/pl_ops.bin";
     bool live = false;    // 相机实时模式：持续推理并把结果推给已连接的客户端
     bool pl_test = false; // DMA 回环自检；可跟字节数
     int pl_test_bytes = 0;
@@ -82,6 +86,9 @@ Args parse_args(int argc, char** argv) {
         else if (s == "--uio") a.uio = true;
         else if (s == "--devmem") a.devmem = true;
         else if (s == "--pl") a.pl = true;
+        else if (s == "--pl-full") a.pl_full = true;
+        else if (s == "--pl-blob" && i + 1 < argc) a.pl_blob = argv[++i];
+        else if (s == "--pl-ops" && i + 1 < argc) a.pl_ops = argv[++i];
         else if (s == "--live") a.live = true;
         else if (s == "--pl-test") {
             a.pl_test = true;
@@ -265,10 +272,24 @@ std::string infer_once(ncnn::Net& net, const unsigned char* jpg, int len, int im
 
 #ifdef __linux__
 // ---- 相机 / 原始帧通路的公共部分 ----
+static PlFull g_pf;
+static bool g_pf_on = false;
 
 // 输入张量 → 推理 → 解码。每次推理独立 extractor；orig_w/orig_h 是出框坐标所在的原图尺寸
+// rgb 非空且 --pl-full 已初始化时走 PL 整网引擎；否则原样走 fp32 ncnn（一键回退）。
 bool extract_dets(ncnn::Net& net, ncnn::Mat& in, int imgsz, int orig_w, int orig_h,
-                  std::vector<iryl::Det>& dets, double& infer, double& post) {
+                  std::vector<iryl::Det>& dets, double& infer, double& post,
+                  const unsigned char* rgb = nullptr) {
+    if (g_pf_on && rgb) {
+        static std::vector<float> out0(5 * 2100);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!g_pf.run(rgb, out0.data())) return false;
+        infer = ms_since(t1);
+        const auto t2 = std::chrono::steady_clock::now();
+        dets = iryl::decode(out0.data(), 5, 2100, imgsz, orig_w, orig_h);
+        post = ms_since(t2);
+        return true;
+    }
     ncnn::Mat out;
     bool ok = false;
     {
@@ -412,7 +433,7 @@ std::string infer_pl(ncnn::Net& net, iryl::PlPath& path, const unsigned char* yu
     const double pre = ms_since(t0);
     std::vector<iryl::Det> dets;
     double infer = 0, post = 0;
-    if (!extract_dets(net, in, imgsz, imgsz, imgsz, dets, infer, post)) return "{\"error\":\"extract_fail\"}";
+    if (!extract_dets(net, in, imgsz, imgsz, imgsz, dets, infer, post, path.out)) return "{\"error\":\"extract_fail\"}";
     return build_json_ext(dets, 0, pre, dma, infer, post, src, true, lo_used, gain_used, path.min14, path.max14,
                           zone_alarm(dets), imgsz, src_w, src_h);
 }
@@ -470,7 +491,7 @@ std::string infer_arm_raw(ncnn::Net& net, const unsigned char* yuy2, unsigned le
     const double pre = ms_since(t0);
     std::vector<iryl::Det> dets;
     double infer = 0, post = 0;
-    if (!extract_dets(net, in, imgsz, imgsz, imgsz, dets, infer, post)) return "{\"error\":\"extract_fail\"}";
+    if (!extract_dets(net, in, imgsz, imgsz, imgsz, dets, infer, post, padded.data())) return "{\"error\":\"extract_fail\"}";
     iryl::window_from_stats(mn, mx, lo, gain);
     return build_json_ext(dets, 0, pre, 0, infer, post, src, false, lo_used, gain_used, mn, mx,
                           zone_alarm(dets), imgsz, src_w, src_h);
@@ -581,6 +602,13 @@ int serve(const Args& a) {
 #ifdef __linux__
     iryl::PlPath path;  // --pl：原始帧走 FPGA 预处理。init 先核对位流与电平移位器，不满足即退出，不碰 PL
     if (a.pl && !path.init()) return 1;
+    if (a.pl_full) {
+        if (!g_pf.init(a.pl_blob.c_str(), a.pl_ops.c_str())) {
+            fprintf(stderr, "[pl-full] init fail: %s\n", g_pf.err.c_str()); return 1;
+        }
+        g_pf_on = true;
+        fprintf(stderr, "[pl-full] ready\n");
+    }
     unsigned arm_lo = 0, arm_gain = 4;  // --pl 关闭时的 ARM 侧窗口
 #endif
 
@@ -890,6 +918,13 @@ int serve_live(const Args& a) {
     if (!load_net(net, a)) return 1;
     iryl::PlPath path;
     if (a.pl && !path.init()) return 1;
+    if (a.pl_full) {
+        if (!g_pf.init(a.pl_blob.c_str(), a.pl_ops.c_str())) {
+            fprintf(stderr, "[pl-full] init fail: %s\n", g_pf.err.c_str()); return 1;
+        }
+        g_pf_on = true;
+        fprintf(stderr, "[pl-full] ready\n");
+    }
     iryl::V4l2Capture cam;
     if (a.uvc.empty()) { fprintf(stderr, "--live 需要配 --uvc [设备]\n"); return 2; }
     if (!cam.open(a.uvc.c_str(), 256, 192) || !cam.start()) return 1;
