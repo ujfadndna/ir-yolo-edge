@@ -1,0 +1,13 @@
+{
+  "tag": "clean_ncnn",
+  "param": "runs/detect/person_m3fd/weights/best_ncnn_model/model.ncnn.param",
+  "imgsz": 320,
+  "subset": 300,
+  "seed": 42,
+  "mAP50": 0.475,
+  "per_class_ap": {
+    "class_0": 0.475
+  },
+  "merge": null,
+  "decode_ms_avg": 0.23
+}

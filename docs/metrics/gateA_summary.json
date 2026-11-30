@@ -1,0 +1,24 @@
+{
+  "dataset": "M3FD person-only (block split); eval = test subset300 seed42",
+  "train": {
+    "recipe": "yolov8n.pt init, imgsz320 batch32 30ep AdamW lr0=0.0005 momentum0.9 hsv_h=0 hsv_s=0 close_mosaic=5",
+    "device": "RTX 4060 Laptop 8GB (local)",
+    "val_mAP50_full503": 0.436,
+    "val_P": 0.641,
+    "val_R": 0.378
+  },
+  "fp32_onnx_mAP50": 0.475,
+  "fp32_ncnn_mAP50": 0.475,
+  "int8_ort_mAP50": 0.4635,
+  "int8_drop_pt": 1.15,
+  "parity_pt_onnx": {"box_norm_max": 2.623e-06, "cls_max": 1.162e-06, "raw_max_abs": 8.392e-04},
+  "probe_zero": {"clean": "ZERO_PROBE_OK", "p1": "ZERO_PROBE_OK"},
+  "p1_ncnn_mAP50_same_subset": 0.4928,
+  "clean_vs_p1_pt": -1.78,
+  "gates": {"A2_parity_lt_1e-3": "PASS", "A3_int8_drop_le_3pt": "PASS", "probe_zero": "PASS"},
+  "models": {
+    "clean": "deploy/models/ir-person-yolov8n320-fp32-320-clean.param/.bin (M3FD-only learning artifact)",
+    "p1": "deploy/models/ir-perimeter-yolov8n320-fp32-320-p1.param/.bin (union+DEG proven board candidate)"
+  },
+  "note": "P1 0.6066 是 union+proxy_flir_tiny_v2 口径，与此处 M3FD person 子集不可直接比；同子集 ncnn 对照 P1=0.4928 vs clean=0.475"
+}

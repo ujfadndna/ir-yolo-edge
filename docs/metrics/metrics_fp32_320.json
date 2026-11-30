@@ -1,0 +1,11 @@
+{
+  "tag": "fp32_320",
+  "onnx": "export320n/ir_yolov8n_fp32.onnx",
+  "imgsz": 320,
+  "subset": 300,
+  "seed": 42,
+  "mAP50": 0.475,
+  "per_class_ap": {
+    "class_0": 0.475
+  }
+}

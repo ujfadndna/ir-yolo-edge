@@ -1,0 +1,13 @@
+{
+  "tag": "p1_ncnn",
+  "param": "deploy/models/ir-perimeter-yolov8n320-fp32-320-p1.param",
+  "imgsz": 320,
+  "subset": 300,
+  "seed": 42,
+  "mAP50": 0.4928,
+  "per_class_ap": {
+    "class_0": 0.4928
+  },
+  "merge": null,
+  "decode_ms_avg": 0.21
+}

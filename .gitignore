@@ -1,0 +1,39 @@
+# 构建产物
+build/
+.Xil/
+NVIDIA Corporation/
+__pycache__/
+*.pyc
+
+# 数据与模型权重
+data/
+runs/
+*.pt
+*.onnx
+*.bin
+*.bit
+*.dtb
+*.xmodel
+export/*.onnx
+export320n/
+
+# 日志与媒体结果
+logs/
+*.log
+docs/results/
+*.gif
+*.png
+*.jpg
+
+# 板端部署产物
+deploy/board_kit/
+deploy/models/
+
+# 测试向量（二进制）
+*.yuy2
+*.rgb
+*.yuyv
+
+# 第三方与厂商软件
+third_party/
+tiny1b/

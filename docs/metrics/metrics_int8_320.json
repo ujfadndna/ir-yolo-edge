@@ -1,0 +1,11 @@
+{
+  "tag": "int8_320",
+  "onnx": "export320n/ir_yolov8n_int8_ort-320.onnx",
+  "imgsz": 320,
+  "subset": 300,
+  "seed": 42,
+  "mAP50": 0.4635,
+  "per_class_ap": {
+    "class_0": 0.4635
+  }
+}
