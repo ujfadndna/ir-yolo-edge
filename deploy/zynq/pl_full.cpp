@@ -77,25 +77,30 @@ bool PlFull::init(const char* blob_path, const char* ops_path) {
         c.hout = rd<int>(p); c.wout = rd<int>(p); c.k = rd<int>(p); c.stride = rd<int>(p);
         c.pad = rd<int>(p); c.oc_tiles = rd<int>(p); c.has_silu = rd<int>(p);
         c.z_in = rd<int>(p); c.z_mid = rd<int>(p); c.z_out = rd<int>(p);
+        c.acc_mode = rd<int>(p); c.src_ch_off = rd<int>(p); c.acc_off = rd<int>(p);
     }
     return true;
 }
 
 void PlFull::conv(const PlConv& p) {
-    uint32_t in_a = act_base + tens[p.in_tid].addr;
+    uint32_t in_a = act_base + tens[p.in_tid].addr
+                  + (uint32_t)p.src_ch_off * (uint32_t)tens[p.in_tid].pstride;
     uint32_t out_a = act_base + tens[p.out_tid].addr;
     ctrl[0x10 / 4] = in_a;  ctrl[0x14 / 4] = 0;
     ctrl[0x1c / 4] = 0;     ctrl[0x20 / 4] = 0;   // wp = arena 基址（权重在 0，参数在 param_blob_off）
     ctrl[0x28 / 4] = out_a; ctrl[0x2c / 4] = 0;
-    ctrl[0x34 / 4] = p.cin;      ctrl[0x38 / 4] = p.cout;
-    ctrl[0x3c / 4] = p.hin;      ctrl[0x40 / 4] = p.win;
-    ctrl[0x44 / 4] = p.hout;     ctrl[0x48 / 4] = p.wout;
-    ctrl[0x4c / 4] = p.k;        ctrl[0x50 / 4] = p.stride;
-    ctrl[0x54 / 4] = p.pad;      ctrl[0x58 / 4] = p.oc_tiles;
-    ctrl[0x5c / 4] = p.has_silu; ctrl[0x60 / 4] = p.z_in;
-    ctrl[0x64 / 4] = p.z_mid;    ctrl[0x68 / 4] = p.z_out;
-    ctrl[0x6c / 4] = (uint32_t)p.w_off;
-    ctrl[0x70 / 4] = param_blob_off + (uint32_t)p.param_off;
+    ctrl[0x34 / 4] = act_base + (uint32_t)p.acc_off; ctrl[0x38 / 4] = 0;   // acc_buf：int32 部分和 scratch
+    /* 映射同 conv_engine_ctrl_s_axi.v：标量 8 字节一对，见 engine_driver.c 注释 */
+    ctrl[0x40 / 4] = (uint32_t)p.acc_mode;
+    ctrl[0x48 / 4] = p.cin;      ctrl[0x50 / 4] = p.cout;
+    ctrl[0x58 / 4] = p.hin;      ctrl[0x60 / 4] = p.win;
+    ctrl[0x68 / 4] = p.hout;     ctrl[0x70 / 4] = p.wout;
+    ctrl[0x78 / 4] = p.k;        ctrl[0x80 / 4] = p.stride;
+    ctrl[0x88 / 4] = p.pad;      ctrl[0x90 / 4] = p.oc_tiles;
+    ctrl[0x98 / 4] = p.has_silu; ctrl[0xa0 / 4] = p.z_in;
+    ctrl[0xa8 / 4] = p.z_mid;    ctrl[0xb0 / 4] = p.z_out;
+    ctrl[0xb8 / 4] = (uint32_t)p.w_off;
+    ctrl[0xc0 / 4] = param_blob_off + (uint32_t)p.param_off;
     ctrl[0] = 1;
     while (!(ctrl[0] & 2)) {}
     conv_calls++;

@@ -44,6 +44,7 @@ class PlSim:
         self.arena = np.zeros(self.t["act_bytes"], dtype=np.int8)
         self.tm = self.t["tensors"]
         self.last_acc = {}
+        self.partial = {}
 
     def view(self, name):
         m = self.tm[name]
@@ -57,6 +58,7 @@ class PlSim:
         m = self.tm[self.t["input"]]
         q = np.clip(np.round(x[0] / m["scale"]) + m["zp"], -128, 127).astype(np.int8)
         self.view(self.t["input"])[:] = q
+        self.partial = {}
         for op in self.t["ops"]:
             getattr(self, "_" + op["op"])(op, keep_acc)
         return {h: self.view(h).copy() for h in self.t["head_outputs"]}
@@ -64,7 +66,10 @@ class PlSim:
     def _conv(self, op, keep_acc):
         p = self.t["convs"][op["param"]]
         cin, cout, k, s, pad = p["cin"], p["cout"], p["k"], p["stride"], p["pad"]
-        src = self.view(p["src"]).astype(np.int32)
+        # 拆分调用的通道切片：[ch_off : ch_off+cin]（引擎侧由驱动把指针偏移到该处，
+        # 引擎只读 cin 个通道；这里上界必须显式，ch_off=0 时不能把整层 256 通道都喂进来）
+        ch0 = p.get("src_ch_off", 0)
+        src = self.view(p["src"])[ch0:ch0 + cin].astype(np.int32)
         # 补边必须填 zp_in：ONNX 在 fp32 补 0.0，而 acc 里 zp 修正已折进 bias，
         # 填 0 码等于补了一个 -zp_in*s_in 的非零值，边界会系统性偏。
         xp = np.pad(src, ((0, 0), (pad, pad), (pad, pad)), constant_values=p["z_in"])
@@ -82,6 +87,13 @@ class PlSim:
             if keep_acc:
                 self.last_acc[(op["param"], tile)] = acc.copy()
             po = p["p_off"] + tile * self.lanes
+            am = p.get("acc_mode", 0)
+            if am == 1:
+                # 拆分第一次调用：只存 int32 部分和（精确可结合），不 requant 不写输出
+                self.partial[(p["acc_key"], tile)] = acc
+                continue
+            if am == 2:
+                acc = acc + self.partial[(p["acc_key"], tile)]
             v = requantize(acc.T, self.bias[po:po + self.lanes], self.q31[po:po + self.lanes],
                            self.shift[po:po + self.lanes], p["z_mid"])
             if p["has_silu"]:

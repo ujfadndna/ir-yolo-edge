@@ -20,6 +20,7 @@ struct PlConv {
     int w_off, param_off;
     int cin, cout, hin, win, hout, wout;
     int k, stride, pad, oc_tiles, has_silu, z_in, z_mid, z_out;
+    int acc_mode, src_ch_off, acc_off;   // 拆分调用：1=写 int32 部分和 2=读回累加；ch 通道偏移；scratch 相对 act_base
 };
 
 struct PlFull {

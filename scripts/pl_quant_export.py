@@ -299,6 +299,7 @@ def main():
     layer_ops, tensor_meta = [], {}
     cursor_w = 0
     param_cursor = 0
+    p_off_cursor = 0   # bias/q31/shift 的条目偏移，按层累计一次（拆分的两条记录共享同一参数块）
     conv_params = []
     for i in sorted(pl):
         n = nodes[i]
@@ -353,6 +354,12 @@ def main():
             pad_c = (cout + LANES - 1) // LANES * LANES
             wpad = np.zeros((pad_c, K), dtype=np.int8)
             wpad[:cout] = wflat
+            # 拆分：K 超过引擎的 K_MAX（2048）时把 cin 对半拆成两次调用 + int32 部分和。
+            # 只有 2 个 cin=256 3x3 头层（K=2304）命中。W 一次追加（k-major 连续，
+            # 前半 = 调用 A，后半 = 调用 B）；参数块只在第二次调用用到 requant。
+            ENG_K_MAX = 2048
+            nrec = 2 if K > ENG_K_MAX else 1
+            cin1 = (cin + 1) // 2
             # DDR 布局 k-major：一个 256 位字装 32 个 oc 的同一个 k。
             # 引擎载入时按字写 32 个不同 bank，地址只有乘加、没有运行时除法（除法会毁掉 II=1）。
             W.append(wpad.T.reshape(-1))
@@ -364,18 +371,29 @@ def main():
             SHIFT.append(pad_arr(np.array(shs, dtype=np.int64), 0))
             WS.append(pad_arr(s_w, 1.0))
             lut = silu_lut(s_mid, z_mid, scale[out_t], zp[out_t]) if has_silu else np.zeros(256, dtype=np.int8)
-            LUT.append(lut)
+            # LUT 按 conv_params 记录数追加：模拟器按 op["param"]×256 索引，拆分后记录数 > 层数
+            for _ in range(nrec):
+                LUT.append(lut)
             pidx.append(len(conv_params))
-            conv_params.append(dict(
-                name=n.name, src=src, dst=dst, out=out_t, has_silu=has_silu,
-                cin=cin, cout=cout, hin=hin, win=win, hout=hout, wout=wout,
-                k=k, stride=stride, pad=pad, K=K, oc_tiles=pad_c // LANES,
-                p_off=sum(c["oc_tiles"] * LANES for c in conv_params),
-                s_in=s_in, z_in=z_in, s_mid=s_mid, z_mid=z_mid,
-                s_out=scale[out_t], z_out=zp[out_t],
-                in_addr=arena[src], out_addr=arena[out_t], w_off=woff[-1],
-                mac=cout * cin * k * k * hout * wout,
-            ))
+            po = p_off_cursor
+            for r_i in range(nrec):
+                cin_r = cin if nrec == 1 else (cin1 if r_i == 0 else cin - cin1)
+                conv_params.append(dict(
+                    name=n.name if nrec == 1 else f"{n.name}#{r_i + 1}",
+                    src=src, dst=dst, out=out_t, has_silu=has_silu,
+                    cin=cin_r, cout=cout, hin=hin, win=win, hout=hout, wout=wout,
+                    k=k, stride=stride, pad=pad,
+                    K=cin_r * k * k, oc_tiles=pad_c // LANES,
+                    p_off=po,
+                    src_ch_off=0 if r_i == 0 else cin1,
+                    acc_mode=0 if nrec == 1 else (1 if r_i == 0 else 2),
+                    acc_key=n.name if nrec > 1 else None,
+                    w_off=woff[-1] + (r_i * cin1 * k * k * pad_c if r_i else 0),
+                    s_in=s_in, z_in=z_in, s_mid=s_mid, z_mid=z_mid,
+                    s_out=scale[out_t], z_out=zp[out_t],
+                    in_addr=arena[src], out_addr=arena[out_t],
+                    mac=cout * cin_r * k * k * hout * wout,
+                ))
             # 每层参数打包成连续块：bias[pad_c] q31[pad_c] shift[pad_c] lut[256]
             # 引擎只需一个 param 指针，PS 侧每层少写十几个寄存器。
             pk = np.concatenate([pad_arr(bias_eff, 0).astype(np.int32).view(np.int8),
@@ -384,9 +402,12 @@ def main():
                                  lut.astype(np.int8)])
             assert pk.size % 64 == 0, "参数块须 64 字节对齐"
             PK.append(pk)
-            conv_params[-1]["param_off"] = param_cursor
+            for r_i in range(nrec):
+                conv_params[-nrec + r_i]["param_off"] = param_cursor
             param_cursor += pk.size
-            layer_ops.append(dict(op="conv", param=len(conv_params) - 1, name=n.name))
+            for r_i in range(nrec):
+                layer_ops.append(dict(op="conv", param=len(conv_params) - nrec + r_i, name=n.name))
+            p_off_cursor += pad_c
         elif op == "Add":
             a, bb, out = n.input[0], n.input[1], n.output[0]
             layer_ops.append(dict(op="add", a=a, b=bb, out=out, name=n.name,
@@ -434,8 +455,20 @@ def main():
     param_blob = np.concatenate(PK)
     off_pb = (off_l + lut_all.size + 63) // 64 * 64
     a_base = (off_pb + param_blob.size + 63) // 64 * 64
-    total = a_base + act_bytes
-    print(f"WEIGHT_BYTES={wbytes} PARAM_BYTES={a_base - p_base} ACT_BYTES={act_bytes}")
+    # int32 部分和 scratch：跟在激活区后面；同一层的 A/B 调用共享同一块（按 acc_key），
+    # acc_off 相对 act_base（板上 PA = act_base + acc_off，与张量寻址同一基址）
+    sc_abs = a_base + act_bytes
+    seen = {}
+    for c in conv_params:
+        if c.get("acc_mode"):
+            key = c["acc_key"]
+            if key not in seen:
+                seen[key] = sc_abs - a_base
+                sc_abs += (c["hout"] * c["wout"] * c["oc_tiles"] * LANES * 4 + 63) // 64 * 64
+            c["acc_off"] = seen[key]
+    scratch_bytes = sc_abs - (a_base + act_bytes)
+    total = a_base + act_bytes + scratch_bytes
+    print(f"WEIGHT_BYTES={wbytes} PARAM_BYTES={a_base - p_base} ACT_BYTES={act_bytes} SCRATCH_BYTES={scratch_bytes}")
     print(f"ARENA_TOTAL={total} ({total / 1e6:.2f} MB) / {ARENA_SIZE / 1e6:.2f} MB")
     assert total <= ARENA_SIZE, "arena 超出 16 MiB 保留区"
 

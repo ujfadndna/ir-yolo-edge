@@ -60,10 +60,11 @@ def main():
             raise SystemExit("unknown op " + k)
     convs = []
     for p in t["convs"]:
-        convs.append(struct.pack("<2i16i", tid[p["src"]], tid[p["out"]],
+        convs.append(struct.pack("<2i19i", tid[p["src"]], tid[p["out"]],
                                  p["w_off"], p["param_off"], p["cin"], p["cout"], p["hin"], p["win"],
                                  p["hout"], p["wout"], p["k"], p["stride"], p["pad"], p["oc_tiles"],
-                                 int(p["has_silu"]), p["z_in"], p["z_mid"], p["z_out"]))
+                                 int(p["has_silu"]), p["z_in"], p["z_mid"], p["z_out"],
+                                 p.get("acc_mode", 0), p.get("src_ch_off", 0), p.get("acc_off", 0)))
     heads = [tid[h] for h in t["head_outputs"]]
     with open(args.out_ops, "wb") as f:
         f.write(struct.pack("<7i", t["arena_base"], t["act_base"], t["weight_bytes"],

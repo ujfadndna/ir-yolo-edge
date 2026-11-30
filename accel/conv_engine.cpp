@@ -13,10 +13,10 @@
 #include "pl_requant.h"
 
 #define LANES 64
-// K_MAX=1152（cin≤128 的 3x3）：w[64][2304] 每 bank 2304B 超 BRAM18 的 2KB 要两片，
-// 实测吃 128 个 BRAM18 直接超预算。降到 1152 后每 bank 一片，省 64 个。
-// cin=256 的 3x3 层（2 个检测头）由导出器拆成两次调用 + int32 部分和累加。
-#define K_MAX 2304
+// K_MAX=2048：w 每银行 2048 字节恰好是 BRAM18 的 2K×9 模式，仍 1 片（2304 会溢出到 2 片，
+// 实测多吃 64 片 BRAM18 直接超预算）。cin=256 的 3x3 层（2 个检测头，K=2304）由导出器
+// 拆成两次 cin=128 调用 + int32 部分和（acc_mode 1=写部分和 2=读回累加），经 acc_buf 走 DDR。
+#define K_MAX 2048
 #define IN_MAX 57344
 #define PB_MAX 192   // 必须 ≥ 最大 wout(160)：3x3 按整行处理，块不对齐行边界会写错位
 #define RQ 8
@@ -28,16 +28,21 @@ static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
 
 void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
+                 ap_uint<256>* acc_buf, int acc_mode,
                  int cin, int cout, int hin, int win, int hout, int wout,
                  int k, int stride, int pad, int oc_tiles,
                  int has_silu, int zp_in, int zp_mid, int zp_out,
                  int w_off, int p_off) {
 #pragma HLS INTERFACE m_axi port=in  offset=slave bundle=gmem0 depth=3328 num_read_outstanding=8 max_read_burst_length=64
+// acc_buf 与 in 共 bundle：同一 bundle 的端口适配器参数必须完全一致（HLS 214-215），否则 csynth 拒绝
+#pragma HLS INTERFACE m_axi port=acc_buf offset=slave bundle=gmem0 depth=1600 num_read_outstanding=8 max_read_burst_length=64
 #pragma HLS INTERFACE m_axi port=wp  offset=slave bundle=gmem1 depth=4608 num_read_outstanding=8 max_read_burst_length=64
 #pragma HLS INTERFACE m_axi port=out offset=slave bundle=gmem2 depth=13312 num_write_outstanding=8 max_write_burst_length=64
 #pragma HLS INTERFACE s_axilite port=in    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=wp    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=out   bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=acc_buf bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=acc_mode bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=cin      bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=cout     bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=hin      bundle=ctrl
@@ -55,7 +60,6 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS INTERFACE s_axilite port=w_off    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=p_off    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=return   bundle=ctrl
-
     ap_int<8> w[LANES][K_MAX];
 #pragma HLS ARRAY_PARTITION variable=w complete dim=1
 #pragma HLS BIND_STORAGE variable=w type=ram_2p impl=bram
@@ -177,9 +181,24 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                 }
                 ap_int<32> acc[LANES];
 #pragma HLS ARRAY_PARTITION variable=acc complete
-                for (int oc = 0; oc < LANES; oc++) {
+                if (acc_mode == 2) {
+                    // 第二次调用：读回第一次的 int32 部分和作初值（每像素 8 个 256 位字，
+                    // 8 次读 II=1；只有 2 个 10x10 小层走这条路，端口压力可忽略）。
+                    // 索引必须用全局像素号 gp：3x3 按块处理时块内 p 每块都从 0 重来，
+                    // 用 p 会反复覆写/读错暂存区前 80 个字（csim 已踩）。
+                    for (int g = 0; g < LANES / 8; g++) {
+#pragma HLS PIPELINE II=1
+                        ap_uint<256> pw = acc_buf[gp * (LANES / 8) + g];
+                        for (int u = 0; u < 8; u++) {
 #pragma HLS UNROLL
-                    acc[oc] = 0;
+                            acc[g * 8 + u] = (ap_int<32>)pw.range(u * 32 + 31, u * 32);
+                        }
+                    }
+                } else {
+                    for (int oc = 0; oc < LANES; oc++) {
+#pragma HLS UNROLL
+                        acc[oc] = 0;
+                    }
                 }
                 if (k == 1) {
                     for (int ic = 0; ic < cin; ic++) {
@@ -219,6 +238,18 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                 const int rbl = oy - oy0;
                 const int wi = rbl * (RSo >> 3) + (ox >> 3);
                 const int by = (ox & 7) * 8;
+                if (acc_mode == 1) {
+                    // 第一次调用：不 requant，把 int32 累加值按 8 lane×32b 打包 256 位字写 DDR
+                    for (int g = 0; g < LANES / 8; g++) {
+#pragma HLS PIPELINE II=1
+                        ap_uint<256> pw;
+                        for (int u = 0; u < 8; u++) {
+#pragma HLS UNROLL
+                            pw.range(u * 32 + 31, u * 32) = (ap_int<32>)acc[g * 8 + u];
+                        }
+                        acc_buf[gp * (LANES / 8) + g] = pw;
+                    }
+                } else {
                 for (int j = 0; j < LANES; j += RQ) {
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=out_buf inter false
@@ -231,10 +262,13 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                         out_buf[j + u][wi] = cur;
                     }
                 }
+                }
             }
-            // 输出按行写：行对齐存储 → 每输出字恰一次单字读；行尾 padding 与块尾字节清零
+            // 输出按行写：行对齐存储 → 每输出字恰一次单字读；行尾 padding 与块尾字节清零。
+            // acc_mode=1（写部分和）不写 int8 输出。
             const int nwo = RSo / 8;
             const int wrb = RSo >> 3;
+            if (acc_mode != 1) {
             for (int oc = 0; oc < LANES; oc++) {
                 int goc = t * LANES + oc;
                 if (goc >= cout) continue;
@@ -251,6 +285,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                         out[(goc * ST + (oy0 + r) * RSo) / 8 + i] = ow;
                     }
                 }
+            }
             }
         }
     }

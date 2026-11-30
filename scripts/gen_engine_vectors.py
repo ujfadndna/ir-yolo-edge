@@ -60,15 +60,25 @@ def main():
         cin, cout = p["cin"], p["cout"]
         hin, win, h, w = p["hin"], p["win"], p["hout"], p["wout"]
         pad_c = p["oc_tiles"] * lanes
-        inb = pad32(pack_rows(sim.view(p["src"]), cin, hin, win))
-        outb = pad32(pack_rows(sim.view(p["out"]), cout, h, w))
+        ch_off = p.get("src_ch_off", 0)
+        am = p.get("acc_mode", 0)
+        inb = pad32(pack_rows(sim.view(p["src"])[ch_off:ch_off + cin], cin, hin, win))
+        if am == 1:
+            # out 槽存期望的 int32 部分和：引擎按 像素p→字g(8 lane×32b) 布局写 256 位字
+            pb = np.concatenate([sim.partial[(p["acc_key"], t)].T.astype(np.int32) for t in range(p["oc_tiles"])])
+            outb = pb.tobytes()
+            pad_n = (len(outb) + 31) // 32 * 32
+            outb = np.concatenate([np.frombuffer(outb, dtype=np.uint8),
+                                   np.zeros(pad_n - len(outb), dtype=np.uint8)])
+        else:
+            outb = pad32(pack_rows(sim.view(p["out"]), cout, h, w))
         wt = pad32(sim.w[p["w_off"]:p["w_off"] + p["oc_tiles"] * lanes * p["K"]])
         psz = 3 * 4 * pad_c + 256
         prm = pad32(blob[p["param_off"]:p["param_off"] + psz])
         wp = np.concatenate([wt, prm])          # 引擎只有一个 wp 口：权重在前、参数在后
-        hdr = struct.pack("<15i", cin, cout, hin, win, h, w, p["k"], p["stride"], p["pad"],
+        hdr = struct.pack("<16i", cin, cout, hin, win, h, w, p["k"], p["stride"], p["pad"],
                           p["oc_tiles"], int(p["has_silu"]), p["z_in"], p["z_mid"], p["z_out"],
-                          len(inb) // 32)
+                          len(inb) // 32, am)
         recs.append((p["name"], hdr, inb, wp, outb, len(wp) // 32, len(outb) // 32, len(wt)))
     with open(args.out, "wb") as f:
         f.write(struct.pack("<I", len(recs)))
