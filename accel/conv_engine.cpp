@@ -19,7 +19,8 @@
 #define K_MAX 2048
 #define IN_MAX 57344
 #define PB_MAX 192   // 必须 ≥ 最大 wout(160)：3x3 按整行处理，块不对齐行边界会写错位
-#define RQ 8
+#define RQ 4   // 8→4：砍一半 requant 实例与 64:1 参数 mux（LUT −~9K，Vivado 探针实测 107.8% 超限）；
+               // 代价 = 排出循环组数 8→16，小 1x1 层效率略降，3x3 主力层无感
 #define CW_MAX 8192
 // out_buf 行对齐打包字的最坏块字数：19 行 × 4 字 = 76（wout=10 的 1x1 层），取 80 覆盖
 #define OW_MAX 80
