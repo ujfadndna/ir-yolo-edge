@@ -21,6 +21,8 @@
 #define PB_MAX 192   // 必须 ≥ 最大 wout(160)：3x3 按整行处理，块不对齐行边界会写错位
 #define RQ 8
 #define CW_MAX 8192
+// out_buf 行对齐打包字的最坏块字数：19 行 × 4 字 = 76（wout=10 的 1x1 层），取 80 覆盖
+#define OW_MAX 80
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
@@ -59,11 +61,11 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS BIND_STORAGE variable=w type=ram_2p impl=bram
     ap_uint<256> lb[IN_MAX / 32];
 #pragma HLS BIND_STORAGE variable=lb type=ram_2p impl=bram
-    // 64 位打包字 + 读改写（RMW）：排出阶段对每个 bank 恰好 1 读 + 1 写，RAM_2P BRAM 两端口正好够，
-    // 写回循环按整字读出直接进 gmem2。上一版把 out_buf 按字节摊成 512 个 LUTRAM bank，
-    // 字节级读出的 512:1 大 mux 吃掉 62K LUT 直接爆板（实测 103K/53.2K）；
-    // 64 bank × 24 字 × 64b = 12KB，每 bank 一片 BRAM18，共 64 片。
-    ap_uint<64> out_buf[LANES][PB_MAX / 8];
+    // 行对齐打包字：每行按 RSo/8 补齐到字边界，写回循环恰好单字读出（无拼接、无双读），
+    // 每 bank 相位分离后恰 2 端口（排出 1R+1W、写回 1R）→ 单份存储。
+    // 上一版 emit 拼接读第二字使端口需求=3，HLS 复制 2 份且每份 BRAM36 → 4 片/bank 爆 BRAM。
+    // 最坏块 19 行 × 4 字 = 76 字 < OW_MAX，64 位宽下每 bank 仍 1 片 BRAM18。
+    ap_uint<64> out_buf[LANES][OW_MAX];
 #pragma HLS ARRAY_PARTITION variable=out_buf complete dim=1
 #pragma HLS BIND_STORAGE variable=out_buf type=ram_2p impl=bram
     ap_int<8> lut[256];
@@ -211,10 +213,15 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                         }
                     }
                 }
-                const int wi = p >> 3;
-                const int by = (p & 7) * 8;
+                // 行对齐字索引：块内行 = oy - oy0，行占 RSo/8 字，无新除法（复用已有 oy/ox）。
+                // DEPENDENCE inter false：j 迭代写不同 bank、p 迭代写不同字，迭代间确无依赖——
+                // 上一版缺它，HLS 对 RMW 排出保守调度成 II=2。
+                const int rbl = oy - oy0;
+                const int wi = rbl * (RSo >> 3) + (ox >> 3);
+                const int by = (ox & 7) * 8;
                 for (int j = 0; j < LANES; j += RQ) {
 #pragma HLS PIPELINE II=1
+#pragma HLS DEPENDENCE variable=out_buf inter false
                     for (int u = 0; u < RQ; u++) {
 #pragma HLS UNROLL
                         ap_int<8> c = pl_requant(acc[j + u], breg[j + u], pq[j + u], psh[j + u], zp_mid);
@@ -225,10 +232,9 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     }
                 }
             }
-            // 输出按行写：每 oc 每行 RSo/8 个 64 位字。行起点不对齐 8 字节时一个输出字
-            // 跨缓冲里相邻两个字（w0/w1），按 off 做字节旋转；无效字节（行尾 padding 与块尾）
-            // 清零。同一 bank 读 w0/w1 各一次，RAM_2P 两端口正好。
+            // 输出按行写：行对齐存储 → 每输出字恰一次单字读；行尾 padding 与块尾字节清零
             const int nwo = RSo / 8;
+            const int wrb = RSo >> 3;
             for (int oc = 0; oc < LANES; oc++) {
                 int goc = t * LANES + oc;
                 if (goc >= cout) continue;
@@ -236,24 +242,11 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     for (int i = 0; i < nwo; i++) {
 #pragma HLS PIPELINE II=1
                         int p0 = r * wout + i * 8;
-                        int w0 = p0 >> 3;
-                        // 行尾 padding 的字可能越过 n 甚至缓冲末尾，钳到合法范围；
-                        // 越界字节反正会被下面的 mask 清零，读到什么无所谓
-                        const int NWB = PB_MAX / 8;
-                        if (w0 > NWB - 1) w0 = NWB - 1;
-                        int w1 = (w0 + 1 > NWB - 1) ? NWB - 1 : w0 + 1;
-                        int off = p0 & 7;
-                        ap_uint<64> wa = out_buf[oc][w0];
-                        ap_uint<64> wb = out_buf[oc][w1];
-                        ap_uint<64> ow = 0;
+                        ap_uint<64> ow = out_buf[oc][r * wrb + i];
                         for (int b = 0; b < 8; b++) {
 #pragma HLS UNROLL
-                            int sb = off + b;
-                            ap_uint<8> v = (sb < 8) ? (ap_uint<8>)wa.range(sb * 8 + 7, sb * 8)
-                                                    : (ap_uint<8>)wb.range((sb - 8) * 8 + 7, (sb - 8) * 8);
                             int col = i * 8 + b;
-                            if (col >= wout || p0 + b >= n) v = 0;
-                            ow.range(b * 8 + 7, b * 8) = v;
+                            if (col >= wout || p0 + b >= n) ow.range(b * 8 + 7, b * 8) = 0;
                         }
                         out[(goc * ST + (oy0 + r) * RSo) / 8 + i] = ow;
                     }
