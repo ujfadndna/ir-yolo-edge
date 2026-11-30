@@ -4,6 +4,45 @@
 # 用法: vivado -mode batch -source build_conv.tcl -nolog -nojournal
 set root D:/Yolo_Red
 cd $root
+# RTL 守卫放在建工程之前：磁盘上的 syn/verilog 可能比位流新（曾出现 v9 DATAFLOW RTL 覆盖 v8，
+# 而本脚本直接 glob 它就悄悄装上更慢的 v9）。失败要早退，别先 -force 覆盖掉已有位流证据。
+proc rtl_sig {dir} {
+    set parts {}
+    foreach f [lsort [glob -nocomplain -directory $dir *.v]] {
+        lappend parts "[file tail $f]:[file size $f]"
+    }
+    return [join $parts ","]
+}
+set rtl_dir $root/build/hls_conv/hls_conv_prj/sol1/syn/verilog
+set stamp $root/build/hls_conv/SOLUTION_STAMP
+if {![file exists $stamp]} {
+    puts "STALE_RTL_NO_STAMP: 先跑 vitis_hls -f accel/run_hls.tcl 生成 SOLUTION_STAMP"; exit 1
+}
+array set st {}
+set fh [open $stamp r]
+foreach line [split [read $fh] "\n"] {
+    if {[regexp {^(\S+)\s+(.*)$} [string trim $line] -> k v]} { set st($k) $v }
+}
+close $fh
+foreach f [glob -nocomplain -directory $rtl_dir *.v] {
+    if {[regexp {_compute\.v$|_read_in|_write_out|_fifo_} [file tail $f]]} {
+        puts "DATAFLOW_RTL_REJECTED: [file tail $f]（v9 乒乓实测 8.78ms 慢于 v8 3.08ms，已弃用）"; exit 1
+    }
+}
+if {![info exists st(RTL_SIG)] || [rtl_sig $rtl_dir] ne $st(RTL_SIG)} {
+    puts "RTL_CHANGED_AFTER_SYNTH: syn/verilog 与 SOLUTION_STAMP 不符，重跑 HLS"; exit 1
+}
+if {[file size $root/accel/conv1x1.cpp] != $st(SRC_SIZE)} {
+    puts "SOURCE_CHANGED_RERUN_HLS: accel/conv1x1.cpp 与综合时的源码不一致"; exit 1
+}
+set rpt $root/build/hls_conv/hls_conv_prj/sol1/syn/report/conv1x1_csynth.rpt
+set fh [open $rpt r]; set txt [read $fh]; close $fh
+set datestr "?"
+regexp {\* Date:[ \t]*([^\r\n]+)} $txt -> datestr
+if {$datestr ne $st(CSYNTH_DATE)} {
+    puts "REPORT_MISMATCH: csynth.rpt($datestr) 与 stamp($st(CSYNTH_DATE)) 不符"; exit 1
+}
+puts "RTL_GUARD_OK src=$st(SRC_SIZE) date=$datestr"
 file mkdir build/conv-vivado
 create_project -force conv_accel build/conv-vivado -part xc7z020clg400-2
 create_bd_design "conv_top"

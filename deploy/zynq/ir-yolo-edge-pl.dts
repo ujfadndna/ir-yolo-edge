@@ -2,9 +2,11 @@
 /*
  * ir-yolo-edge 带 PL 数据通路的设备树变体。在共性部分之外增加：
  *   reserved-memory/dma-buf@3f000000
- *       DDR 顶部 1 MiB，DMA 缓冲区。no-map：不进内核线性映射，也不分给页分配器。
+ *       DDR 顶部 16 MiB（0x3f000000..0x3fffffff），PL 加速器工作区。no-map：不进内核线性映射，也不分给页分配器。
+ *       容量依据：int8 权重 3.0 MB + 激活 ~4.5 MB + golden/输出缓冲，1 MiB 装不下整网。
+ *       内核窗口实测是 10000000-3fffffff（768 MB，见 /proc/iomem），本段正好落在窗口顶部，合法。
  *       为什么不用 bootargs 的 mem=1008M：本板实测它会让内核在打印第一行日志前无声卡死
- *       （内核原本只识别 0x10000000 起的 768 MB，mem= 会整段删掉重建）；见 docs/debug-case.md。
+ *       （mem= 会整段删掉重建内存块）；见 deploy/boot_args.py:8。扩容量只改本节点 reg，bootargs 不动。
  *   ir-uio-dma  AXI DMA 寄存器（0x40400000）。中断 pl_ps_irq0 → GIC 61，设备树第二个单元写 29，电平触发。
  *   ir-dma-buf  同一段物理地址的 generic-uio 节点，用户态直接映射读写。
  * 节点全部用 compatible="generic-uio"，由 uio_pdrv_genirq 接管，不会触发内核自带的 xilinx_dma 驱动。
@@ -20,7 +22,7 @@
 		ranges;
 
 		pl_dma_buf: dma-buf@3f000000 {
-			reg = <0x3f000000 0x100000>;
+			reg = <0x3f000000 0x1000000>;
 			no-map;
 		};
 	};
@@ -34,6 +36,6 @@
 
 	ir-dma-buf@3f000000 {
 		compatible = "generic-uio";
-		reg = <0x3f000000 0x100000>;
+		reg = <0x3f000000 0x1000000>;
 	};
 };
