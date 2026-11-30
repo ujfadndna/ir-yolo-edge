@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+/*
+ * ir-yolo-edge 带 PL 数据通路的设备树变体。在共性部分之外增加：
+ *   reserved-memory/dma-buf@3f000000
+ *       DDR 顶部 1 MiB，DMA 缓冲区。no-map：不进内核线性映射，也不分给页分配器。
+ *       为什么不用 bootargs 的 mem=1008M：本板实测它会让内核在打印第一行日志前无声卡死
+ *       （内核原本只识别 0x10000000 起的 768 MB，mem= 会整段删掉重建）；见 docs/debug-case.md。
+ *   ir-uio-dma  AXI DMA 寄存器（0x40400000）。中断 pl_ps_irq0 → GIC 61，设备树第二个单元写 29，电平触发。
+ *   ir-dma-buf  同一段物理地址的 generic-uio 节点，用户态直接映射读写。
+ * 节点全部用 compatible="generic-uio"，由 uio_pdrv_genirq 接管，不会触发内核自带的 xilinx_dma 驱动。
+ * 引导：python deploy/reset_boot.py --pl（bootargs 与基础版完全相同）。
+ */
+/dts-v1/;
+#include "ir-yolo-edge.dtsi"
+
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		pl_dma_buf: dma-buf@3f000000 {
+			reg = <0x3f000000 0x100000>;
+			no-map;
+		};
+	};
+
+	ir-uio-dma@40400000 {
+		compatible = "generic-uio";
+		reg = <0x40400000 0x10000>;
+		interrupt-parent = <&intc>;
+		interrupts = <0 29 4>;
+	};
+
+	ir-dma-buf@3f000000 {
+		compatible = "generic-uio";
+		reg = <0x3f000000 0x100000>;
+	};
+};

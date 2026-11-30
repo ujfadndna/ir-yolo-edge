@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MIT
+/*
+ * ir-yolo-edge 板端设备树（正点原子领航者 ZYNQ7020 V2），基础版：PS 外设 + 两个 AXI GPIO 的 UIO 节点。
+ * 不含 DMA 与保留内存节点。共性部分在 ir-yolo-edge.dtsi；带 PL 数据通路的变体是 ir-yolo-edge-pl.dts。
+ * 无论用哪个变体，PL 寄存器都只能在位流载入之后访问。
+ */
+/dts-v1/;
+#include "ir-yolo-edge.dtsi"

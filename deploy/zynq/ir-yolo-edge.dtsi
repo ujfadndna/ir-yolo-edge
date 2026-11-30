@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+/*
+ * ir-yolo-edge 板端设备树的共性部分（正点原子领航者 ZYNQ7020 V2），被 ir-yolo-edge.dts 与
+ * ir-yolo-edge-pl.dts 包含：PS 外设 + 两个 AXI GPIO 的 UIO 节点。
+ *
+ * 以厂家 atk-navigator-7020.dts 为基底，去掉厂家参考 PL 设计。
+ * 厂家 PL 节点（navigator-7020-pl.dtsi: 音频/frambuf/时钟/AXI GPIO/AXI IIC/PWM）只有在加载
+ * 厂家 bitstream 时才对应真实电路；本项目的引导链（TFTP zImage + dtb + bootz）不加载 bitstream，
+ * PL 以后装的是自研设计（0x4041_0000 ctrl / 0x4042_0000 status），保留厂家节点会让内核在探测阶段
+ * 访问未配置的 PL。
+ */
+#include "atk-navigator-7020.dts"
+
+/delete-node/ &amba_pl;
+/delete-node/ &codec; /* es8388 的 MCLK 来自 PL clk_wiz_0 */
+
+/ {
+	aliases {
+		/delete-property/ i2c2; /* PL AXI IIC */
+	};
+
+	leds {
+		/delete-node/ gpio-led3; /* 挂在 PL axi_gpio_0 */
+		/delete-node/ gpio-led4;
+	};
+
+	ir-uio-ctrl@40410000 {
+		compatible = "generic-uio";
+		reg = <0x40410000 0x1000>;
+	};
+
+	ir-uio-status@40420000 {
+		compatible = "generic-uio";
+		reg = <0x40420000 0x1000>;
+	};
+
+	/* LCD 帧存（256×192 RGB565，双口 BRAM 口 A 挂 GP0；口 B 由 PL 扫描出）——配 lcd_wrapper.bit */
+	ir-lcd-bram@40430000 {
+		compatible = "generic-uio";
+		reg = <0x40430000 0x20000>;
+	};
+};
