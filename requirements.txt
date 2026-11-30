@@ -1,0 +1,11 @@
+# 与参考 D:\Yolo-Redlight 已验证环境对齐（本地 Python 3.10.6 已装齐）
+# torch 为 cu124 轮子（RTX 4060 Laptop）；如需重装走对应 index
+torch==2.6.0
+torchvision==0.21.0
+ultralytics==8.3.229
+onnx==1.16.0
+onnxruntime==1.23.2
+ncnn==1.0.20261020
+opencv-python==4.9.0.80
+numpy==1.26.4
+scipy==1.15.3
