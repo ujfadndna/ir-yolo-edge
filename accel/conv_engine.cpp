@@ -59,14 +59,13 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS BIND_STORAGE variable=w type=ram_2p impl=bram
     ap_uint<256> lb[IN_MAX / 32];
 #pragma HLS BIND_STORAGE variable=lb type=ram_2p impl=bram
-    ap_int<8> out_buf[LANES][PB_MAX];
+    // 64 位打包字 + 读改写（RMW）：排出阶段对每个 bank 恰好 1 读 + 1 写，RAM_2P BRAM 两端口正好够，
+    // 写回循环按整字读出直接进 gmem2。上一版把 out_buf 按字节摊成 512 个 LUTRAM bank，
+    // 字节级读出的 512:1 大 mux 吃掉 62K LUT 直接爆板（实测 103K/53.2K）；
+    // 64 bank × 24 字 × 64b = 12KB，每 bank 一片 BRAM18，共 64 片。
+    ap_uint<64> out_buf[LANES][PB_MAX / 8];
 #pragma HLS ARRAY_PARTITION variable=out_buf complete dim=1
-// 再按像素 cyclic 分 8：打包一个 64 位输出字要读同一 oc 的 8 个连续像素，
-// 只按 oc 分区时这些读落在同一 bank → 端口不够，实测 II 退化到 16。
-// 用 64 位输出字（匹配 HP 口原生宽度）而非 256 位，分区因子 8 而非 32，bank 数 512 而非 2048。
-#pragma HLS ARRAY_PARTITION variable=out_buf cyclic factor=8 dim=2
-// 512 个 bank 每个只有 24 字节，强制 BRAM 会每 bank 吃一片（512 片直接爆），用分布式 RAM
-#pragma HLS BIND_STORAGE variable=out_buf type=ram_2p impl=lutram
+#pragma HLS BIND_STORAGE variable=out_buf type=ram_2p impl=bram
     ap_int<8> lut[256];
 #pragma HLS ARRAY_PARTITION variable=lut complete
     ap_int<32> breg[LANES], pq[LANES], psh[LANES];
@@ -212,16 +211,23 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                         }
                     }
                 }
+                const int wi = p >> 3;
+                const int by = (p & 7) * 8;
                 for (int j = 0; j < LANES; j += RQ) {
 #pragma HLS PIPELINE II=1
                     for (int u = 0; u < RQ; u++) {
 #pragma HLS UNROLL
                         ap_int<8> c = pl_requant(acc[j + u], breg[j + u], pq[j + u], psh[j + u], zp_mid);
-                        out_buf[j + u][p] = has_silu ? lut[(int)c + 128] : c;
+                        ap_int<8> v = has_silu ? lut[(int)c + 128] : c;
+                        ap_uint<64> cur = out_buf[j + u][wi];
+                        cur.range(by + 7, by) = (ap_uint<8>)v;
+                        out_buf[j + u][wi] = cur;
                     }
                 }
             }
-            // 输出按行写：每 oc 每行一段连续 wout 字节（行起点对齐），64 位字
+            // 输出按行写：每 oc 每行 RSo/8 个 64 位字。行起点不对齐 8 字节时一个输出字
+            // 跨缓冲里相邻两个字（w0/w1），按 off 做字节旋转；无效字节（行尾 padding 与块尾）
+            // 清零。同一 bank 读 w0/w1 各一次，RAM_2P 两端口正好。
             const int nwo = RSo / 8;
             for (int oc = 0; oc < LANES; oc++) {
                 int goc = t * LANES + oc;
@@ -229,13 +235,25 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                 for (int r = 0; r < rows; r++) {
                     for (int i = 0; i < nwo; i++) {
 #pragma HLS PIPELINE II=1
+                        int p0 = r * wout + i * 8;
+                        int w0 = p0 >> 3;
+                        // 行尾 padding 的字可能越过 n 甚至缓冲末尾，钳到合法范围；
+                        // 越界字节反正会被下面的 mask 清零，读到什么无所谓
+                        const int NWB = PB_MAX / 8;
+                        if (w0 > NWB - 1) w0 = NWB - 1;
+                        int w1 = (w0 + 1 > NWB - 1) ? NWB - 1 : w0 + 1;
+                        int off = p0 & 7;
+                        ap_uint<64> wa = out_buf[oc][w0];
+                        ap_uint<64> wb = out_buf[oc][w1];
                         ap_uint<64> ow = 0;
                         for (int b = 0; b < 8; b++) {
 #pragma HLS UNROLL
+                            int sb = off + b;
+                            ap_uint<8> v = (sb < 8) ? (ap_uint<8>)wa.range(sb * 8 + 7, sb * 8)
+                                                    : (ap_uint<8>)wb.range((sb - 8) * 8 + 7, (sb - 8) * 8);
                             int col = i * 8 + b;
-                            int pp = r * wout + col;
-                            ap_int<8> v = (col < wout && pp < n) ? out_buf[oc][pp] : (ap_int<8>)0;
-                            ow.range(b * 8 + 7, b * 8) = (ap_uint<8>)v;
+                            if (col >= wout || p0 + b >= n) v = 0;
+                            ow.range(b * 8 + 7, b * 8) = v;
                         }
                         out[(goc * ST + (oy0 + r) * RSo) / 8 + i] = ow;
                     }
