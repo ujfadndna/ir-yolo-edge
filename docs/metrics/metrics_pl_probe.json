@@ -1,0 +1,49 @@
+{
+  "tag": "pl-probe-2026-11-30",
+  "board": "ATK Zynq-7020 V2, xc7z020clg400-2, FCLK0 100MHz, PCAP 载入",
+  "hp_bandwidth": {
+    "config": "bw_probe 独占 HP0(读)/HP1(写)，各经独立 1→1 axi_interconnect（AXI4→AXI3 转换）",
+    "burst_words": 64,
+    "num_read_outstanding": 16,
+    "num_write_outstanding": 16,
+    "measurements": [
+      {"words": 16384, "bytes_mb": 1.05, "ms": 2.921, "mbps": 359.0, "copy_err": 0},
+      {"words": 65536, "bytes_mb": 4.19, "ms": 11.675, "mbps": 359.2, "copy_err": 0},
+      {"words": 131072, "bytes_mb": 8.39, "ms": 23.349, "mbps": 359.3, "copy_err": 0}
+    ],
+    "sustained_mbps": 359.3,
+    "note": "读+写合计口径。单口 64 位 @100MHz 理论 800MB/s，实测 359MB/s。PoC 的 124MB/s 源于三个 gmem 挤一个 3→1 互联进单 HP0 + int32 输出（输出占其流量 89%）。"
+  },
+  "mac64_skeleton": {
+    "shape": "32->64 @80x80, int8 输入, int32 输出（与 v8 同构，仅 oc 展开加倍）",
+    "csim_latency_ms": 3.581,
+    "board_ms": 10.882,
+    "verify_err": 0,
+    "verify_elems": 409600,
+    "board_gmacps": 1.205,
+    "dsp": 64,
+    "wns_ns": 0.665606,
+    "bram_tiles": 75,
+    "bram_pct": 53.57,
+    "note": "板测/csim = 3.04×，访存停顿主导。int32 输出 1.64MB 占该核总流量 1.845MB 的 89%。"
+  },
+  "decisions": {
+    "lanes": 64,
+    "lanes_rationale": "WNS +0.666ns 过了 ≥+0.5ns 门，但未达 ≥+1.5ns，按计划规则不升 128 路",
+    "compute_floor_ms": 158,
+    "compute_floor_basis": "1.0102 GMAC / 64 lane / 100MHz",
+    "io_floor_ms": 33,
+    "io_floor_basis": "约 12MB/帧 ÷ 359MB/s",
+    "bottleneck": "算力受限（158ms 算力地板 > 33ms I/O 地板）",
+    "engine_output_int8": "相对 mac64 的 int32 输出，输出流量降 4 倍，是效率提升的主因"
+  },
+  "v8_poc_baseline_reproduced": {
+    "pl_conv_ms": [8.249, 8.251, 8.253, 8.255],
+    "verify_err": 0,
+    "wns_ns": 0.646074,
+    "arm_neon_int8_ms_quiet_board": 21.175,
+    "arm_neon_int8_ms_busy_board": [23.598, 24.616, 30.183],
+    "speedup_single_layer_quiet": 2.57,
+    "note": "重建位流 WNS 与原 v8 完全一致；板上并发 ir_infer --live 会抬高 ARM 基线，对照须同环境实测"
+  }
+}
