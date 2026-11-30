@@ -37,3 +37,5 @@ deploy/models/
 # 第三方与厂商软件
 third_party/
 tiny1b/
+# PL 加速器生成物（权重/参数二进制，可由 scripts/pl_quant_export.py 重建）
+export/*.npz
