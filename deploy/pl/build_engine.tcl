@@ -5,13 +5,16 @@
 #       （批处理需 set ENGINE_BATCH=1，保留 exit 语义）
 #       或 MCP 会话内: cd D:/Yolo_Red; source deploy/pl/build_engine.tcl（不退场，
 #       结果写 build/engine_build_status.txt，WNS/位流路径见 VERDICT 行）
-# 退出/落盘二合一：批处理 exit 带码，会话模式打印并写状态文件
+# 退出/落盘二合一：批处理 exit 带码；会话模式打印并写状态文件。
+# 注意：MCP 模式 batch_exit 必须终止脚本流程（return -code return 向 source 传播），
+# 否则 TIMING_FAIL 分支会继续落到 BITSTREAM_OK 分支二次覆写 VERDICT（2026-12-01 已踩）。
 proc batch_exit {code wns} {
     set fh [open build/engine_build_status.txt w]
     puts $fh "VERDICT code=$code WNS=$wns"
     close $fh
     puts "BUILD_DONE_CODE $code WNS $wns"
     if {[info exists ::env(ENGINE_BATCH)]} { exit $code }
+    return -code return
 }
 set root D:/Yolo_Red
 cd $root
@@ -21,8 +24,30 @@ file mkdir build/engine-vivado
 # 断点续跑：工程存在则复用（PS7/互联的 OOC 综合缓存不被 create_project -force 杀掉），
 # 只重综合变更模块；否则全量创建
 set proj build/engine-vivado/engine_accel.xpr
+if {[catch {current_project} curproj] == 0} { close_project }  ;# 会话模式重入：先关掉上次留下的工程
 if {[file exists $proj]} {
     open_project $proj
+    # === RTL 同步（第 11 轮教训：module-reference 的 OOC 运行不受 reset_run synth_1
+    # 级联复位；HLS 重新生成后文件名会变（mul_32s_32s_64_1_1 → _3_1、新增 pl_mul64），
+    # 旧注册列表 + 未复位的 OOC dcp = 74 分钟 impl 综合的仍是老 RTL（2026-12-01 实锤）===
+    foreach f [get_files -quiet -of_objects [get_filesets sources_1]] {
+        if {[string first "hls_engine" $f] >= 0} {
+            remove_files -fileset sources_1 $f
+        }
+    }
+    add_files -norecurse [glob $rtl/*.v]
+    update_compile_order -fileset sources_1
+    # RTL 内部 FSM 状态数变了 → BD 生成的 wrapper 里的命名参数覆写失效
+    # （ap_ST_fsm_stateN does not exist，实测 ERROR Synth 8-7136），
+    # 必须 update_module_reference 重生成 wrapper；eng0 端口接口未变，连接不受影响
+    if {[llength [get_bd_cells -quiet eng0]] > 0} {
+        update_module_reference [get_bd_cells eng0]
+        generate_target all [get_files engine_top.bd]
+    }
+    if {[llength [get_runs -quiet engine_top_eng0_0_synth_1]] > 0} {
+        reset_run engine_top_eng0_0_synth_1
+        puts "ENG0_OOC_RESET"
+    }
 } else {
 create_project -force engine_accel build/engine-vivado -part xc7z020clg400-2
 create_bd_design "engine_top"
