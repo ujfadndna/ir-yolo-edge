@@ -149,7 +149,9 @@ struct Uio {
 
 // ---- 预处理: JPEG 内存 -> RGB -> bilinear 缩放 -> letterbox(pad=114) -> /255 -> ncnn Mat ----
 // 与 eval_ncnn.py letterbox + ncnn2table mean=[0,0,0] norm=[255,255,255] pixel=RGB 一致。
-ncnn::Mat preprocess(const unsigned char* jpg, int len, int imgsz, int& orig_w, int& orig_h) {
+// letterbox_out 非空时把量化前的 uint8 letterbox RGB（imgsz*imgsz*3）带给调用方（--pl-full 整网入口）。
+ncnn::Mat preprocess(const unsigned char* jpg, int len, int imgsz, int& orig_w, int& orig_h,
+                     std::vector<unsigned char>* letterbox_out = 0) {
     int ch = 0;
     unsigned char* rgb = stbi_load_from_memory(jpg, len, &orig_w, &orig_h, &ch, 3);
     if (!rgb) return ncnn::Mat();
@@ -204,6 +206,7 @@ ncnn::Mat preprocess(const unsigned char* jpg, int len, int imgsz, int& orig_w, 
             dst[(size_t)x * 3 + 2] = b;
         }
     }
+    if (letterbox_out) *letterbox_out = padded;
     ncnn::Mat in = ncnn::Mat::from_pixels(padded.data(), ncnn::Mat::PixelType::PIXEL_RGB, imgsz, imgsz);
     const float mean[3] = {0.f, 0.f, 0.f};
     const float norm[3] = {1 / 255.f, 1 / 255.f, 1 / 255.f};
@@ -305,6 +308,35 @@ bool extract_dets(ncnn::Net& net, ncnn::Mat& in, int imgsz, int orig_w, int orig
         infer = ms_since(t1);
     }
     return ok;
+}
+
+// 静态图 --pl-full：与 infer_once 同构，但推理段换成 PL 整网引擎（letterbox uint8 → g_pf.run → 解码）。
+// JSON 输出与 infer_once 同构（A4 探针/上位机零改动）。引擎 320 原生：imgsz≠320 或 run 失败
+// 一律回退 fp32 ncnn（stderr 留痕，不退出）。
+std::string infer_once_pl(ncnn::Net& net, const unsigned char* jpg, int len, int imgsz,
+                          int& w, int& h, double& pre, double& infer, double& post) {
+    if (imgsz != 320) {
+        fprintf(stderr, "[pl-full] imgsz=%d 不为 320，回退 fp32\n", imgsz);
+        return infer_once(net, jpg, len, imgsz, w, h, pre, infer, post, 0, 0);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<unsigned char> padded;
+    ncnn::Mat in = preprocess(jpg, len, imgsz, w, h, &padded);
+    pre = ms_since(t0);
+    if (in.w == 0) return "{\"error\":\"jpeg_decode_fail\"}";
+
+    std::vector<float> out0(5 * 2100);
+    const auto t1 = std::chrono::steady_clock::now();
+    const bool ok = g_pf.run(padded.data(), &out0[0]);
+    infer = ms_since(t1);
+    if (!ok) {
+        fprintf(stderr, "[pl-full] run fail: %s\n", g_pf.err.c_str());
+        return infer_once(net, jpg, len, imgsz, w, h, pre, infer, post, 0, 0);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    const std::vector<iryl::Det> dets = iryl::decode(&out0[0], 5, 2100, imgsz, w, h);
+    post = ms_since(t2);
+    return build_json(dets, pre, infer, post, w, h);
 }
 
 // 延迟多出 cap、dma，并带上窗口参数与整帧统计
@@ -1149,6 +1181,16 @@ int main(int argc, char** argv) {
         if (!load_net(net, a)) return 1;
 
 #ifdef __linux__
+        // --pl-full：A4 静态图探针可走 PL 整网引擎（63 conv 在 PL，胶水/尾部在 ARM）。
+        // init 失败只打印并继续（fp32 回退），不退出。不带 --pl-full 时本块整体跳过，行为与旧版逐字节一致。
+        if (a.pl_full) {
+            if (g_pf.init(a.pl_blob.c_str(), a.pl_ops.c_str())) {
+                g_pf_on = true;
+                fprintf(stderr, "[pl-full] ready\n");
+            } else {
+                fprintf(stderr, "[pl-full] init fail: %s\n", g_pf.err.c_str());
+            }
+        }
         if (a.image.size() > 5 && a.image.compare(a.image.size() - 5, 5, ".yuy2") == 0) {
             // 原始帧。--pl：走 FPGA 预处理，--dump 把 FPGA 输出落盘（板端对拍 P2）；
             // 不带 --pl：走 ARM 侧回退，跑两遍后用统计出的窗口出结果（与板上逐帧行为一致）
@@ -1166,6 +1208,14 @@ int main(int argc, char** argv) {
                 json = infer_arm_raw(net, &jpg[0], (unsigned)jpg.size(), a.imgsz, lo, gain, "raw", 256, 192,
                                      a.dump.empty() ? 0 : a.dump.c_str());
             }
+            printf("%s\n", json.c_str());
+            return 0;
+        }
+        // 非 .yuy2 静态图且 --pl-full 初始化成功：letterbox→量化→PL 整网→尾部→解码（fp32 回退在函数内）
+        if (g_pf_on) {
+            int w = 0, h = 0;
+            double pre = 0, infer = 0, post = 0;
+            std::string json = infer_once_pl(net, &jpg[0], (int)jpg.size(), a.imgsz, w, h, pre, infer, post);
             printf("%s\n", json.c_str());
             return 0;
         }
