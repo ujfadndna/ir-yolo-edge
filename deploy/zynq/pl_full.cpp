@@ -326,14 +326,27 @@ void PlFull::glue(const uint8_t* op) {
             // vextq 组装；窗口位置越界的 lane（标量版是 continue 跳过）按补边 -128 语义
             // vbslq 屏蔽成 -128 后再 vmaxq_s8——max 不变、逐位一致；中心元 (ky=kx=pd)
             // 恒在界内，-128 不会伪造更大值。越界行整行取 -128（同 continue）。
-            // guard 保证 lo/hi 载入与 16B store 都落在本行 stride 内（跨行只可能读到
-            // 上一行 padding，且被 mask 掉），部署模型 w=10 一个 chunk 覆盖整行。
+            // guard 保证 lo/hi 载入与 16B store 都落在本行 stride 内（qv>=pd 使
+            // row+qv-pd 不越过 channel 行首，无越前读）。
+            // 行 padding 不写——与标量行为一致，未来算子勿读 padding：store 前
+            // overhang lane（qv+j>=w）用目的行原值回填，NEON 写集与标量逐字节一致。
             const int8x16_t NEG = vdupq_n_s8(-128);
             for (int ch = 0; ch < c; ch++) {
                 const int8_t* base = (const int8_t*)ps + ch * S.h * S.rs;
                 uint8_t* orow0 = po + ch * h * O.rs;
                 for (int r = 0; r < h; r++) {
                     int qv = 0;
+                    for (; qv < w && qv < pd; qv++) {  // 头部 [0,pd) 走 scalar：chunk 需 qv>=pd
+                        int best = -128;
+                        for (int ky = 0; ky < k; ky++)
+                            for (int kx = 0; kx < k; kx++) {
+                                int iy = r * st + ky - pd, ix = qv * st + kx - pd;
+                                if (iy < 0 || iy >= S.h || ix < 0 || ix >= S.w) continue;
+                                int v = (int8_t)base[iy * S.rs + ix];
+                                if (v > best) best = v;
+                            }
+                        orow0[r * O.rs + qv] = (uint8_t)best;
+                    }
                     while (qv < w && qv + 16 <= O.rs && qv + 16 + 15 - pd < S.rs) {
                         uint8_t mb[5][16];
                         uint8x16_t msk[5];
@@ -365,7 +378,13 @@ void PlFull::glue(const uint8_t* op) {
                                 acc = vmaxq_s8(acc, vbslq_s8(msk[kx], NEG, wv));
                             }
                         }
-                        vst1q_s8((int8_t*)orow0 + r * O.rs + qv, acc);
+                        // 行 padding 不写——与标量行为一致，未来算子勿读 padding：
+                        // overhang lane（qv+j>=w）用目的行原值回填后再整 16B store
+                        uint8_t sb[16];
+                        for (int j = 0; j < 16; j++) sb[j] = (qv + j < w) ? 0xff : 0;
+                        int8x16_t stv = vbslq_s8(vld1q_u8(sb), acc,
+                                                 vld1q_s8((int8_t*)orow0 + r * O.rs + qv));
+                        vst1q_s8((int8_t*)orow0 + r * O.rs + qv, stv);
                         qv += 16;
                     }
                     for (; qv < w; qv++) {
