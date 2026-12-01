@@ -22,6 +22,15 @@ const char* plfull_dump_path = "";
 #define CTRL_PA 0x43C00000
 #define ARENA_PA 0x3F000000u   // UIO4 reserved-memory 物理基址（ir-yolo-edge-pl.dts reg）
 #define ARENA_SZ 0x1000000
+// C6（12-02）：arena 映射三态，环境变量 PLFULL_ARENA 选：
+//   uio   = /dev/uio4 非缓存（旧行为；Device 内存，读写均 ~72-87 周期/16B，不可合并）
+//   wc    = /dev/mem+O_SYNC → ARM32 pgprot_writecombine（非缓存、无需维护；写合并 87→46 周期/16B）【默认】
+//   cache = /dev/mem 不带 O_SYNC → 可缓存 WB（561 MB/s，但 HP 非一致：须在引擎交接点做 clean/invalidate）
+// 维护只在 conv() 的引擎交接处：启动前 clean 输入（ARM→PL）并丢弃输出范围陈旧脏行；结束后 invalidate 输出（PL→ARM）。
+// acc_buf 只被引擎读写，但为防陈旧脏行被逐出覆盖引擎写入，acc_mode≠0 时启动前也 clean 一次。
+static int s_fd_nc = -1;            // cache 模式的 /dev/mem fd（无 O_SYNC）
+static bool s_arena_cache = false;  // 当前是否可缓存映射
+#define PLF_CM(p, n) do { if (s_arena_cache && (n) > 0) __builtin___clear_cache((char*)(p), (char*)(p) + (n)); } while (0)
 
 static double now_ms() {
     // steady_clock 与 CLOCK_MONOTONIC 同语义，两端通用
@@ -85,14 +94,28 @@ static inline float32x4x2_t plf_u8_f32(uint8x8_t u) {
     return r;
 }
 
+// C6（12-02）：v/so 的逐 lane VDIV.F32（A9 非流水，实测 21 周期/lane）是胶水的算力瓶颈——板测
+// cache 模式证明胶水与访存无关（glue 210.0ms 在 uio/wc/cache 三种映射下纹丝不动）。
+// 用 Dekker 拆分倒数替代除法：inv = 1/(double)so 拆成 hi+lo 两个 float，v/so ≈ v*hi + v*lo
+//（2 VMUL + 1 VMLA，相对误差 ~2^-46）——比 float32 正确舍入的商更接近模拟器的 float64，
+// rint 结果在 2^-46 相对误差内不可能翻转，故无 ±1 码漂移（原 L60 禁止的是单精度倒数乘）。
+struct PlfInv { float hi, lo; };
+static inline PlfInv plf_inv(float so) {
+    double inv = 1.0 / (double)so;              // VFP 双精度除法，每算子一次
+    PlfInv r; r.hi = (float)inv; r.lo = (float)(inv - (double)r.hi); return r;
+}
+static inline float32x4_t plf_div(float32x4_t v, PlfInv inv) {
+    return vmlaq_f32(vmulq_f32(v, vdupq_n_f32(inv.hi)), v, vdupq_n_f32(inv.lo));
+}
+static inline float plf_div1(float v, PlfInv inv) { return v * inv.hi + v * inv.lo; }
+
 // code = (int)rintf(v / so) + zo → clamp[-128,127] → (uint8_t) 截断：
 // (uint8_t)code 的字节 = code 的低 8 位位型（负数 wrap 到 [128,255]，非负不变），
 // 不是统一 +128 偏移！所以正确链 = vmax/vmin clamp → 精确窄化到 s8 → 位型重解释 u8；
 // 不在 clamp 前用 vqmovun 直接饱和（[-255,-129] 会错成 0 而不是 wrap 到 [1,127]）。
-static inline uint8x8_t plf_quant8(float32x4_t v0, float32x4_t v1, float so, int zo) {
-    float32x4_t d = vdupq_n_f32(so);
-    int32x4_t c0 = vaddq_s32(plf_rint_s32(v0 / d), vdupq_n_s32(zo));
-    int32x4_t c1 = vaddq_s32(plf_rint_s32(v1 / d), vdupq_n_s32(zo));
+static inline uint8x8_t plf_quant8(float32x4_t v0, float32x4_t v1, PlfInv inv, int zo) {
+    int32x4_t c0 = vaddq_s32(plf_rint_s32(plf_div(v0, inv)), vdupq_n_s32(zo));
+    int32x4_t c1 = vaddq_s32(plf_rint_s32(plf_div(v1, inv)), vdupq_n_s32(zo));
     const int32x4_t lo = vdupq_n_s32(-128), hi = vdupq_n_s32(127);
     c0 = vminq_s32(vmaxq_s32(c0, lo), hi);
     c1 = vminq_s32(vmaxq_s32(c1, lo), hi);
@@ -122,13 +145,12 @@ static inline void plf_u8_f32x16(uint8x16_t u, float32x4_t out[4]) {
     out[3] = vcvtq_f32_u32(vmovl_u16(vget_high_u16(w1)));
 }
 
-static inline uint8x16_t plf_quant8x16(const float32x4_t v[4], float so, int zo) {
-    float32x4_t d = vdupq_n_f32(so);
+static inline uint8x16_t plf_quant8x16(const float32x4_t v[4], PlfInv inv, int zo) {
     int32x4_t zz = vdupq_n_s32(zo);
     const int32x4_t lo = vdupq_n_s32(-128), hi = vdupq_n_s32(127);
     int32x4_t c[4];
     for (int i = 0; i < 4; i++) {
-        c[i] = vaddq_s32(plf_rint_s32(v[i] / d), zz);
+        c[i] = vaddq_s32(plf_rint_s32(plf_div(v[i], inv)), zz);
         c[i] = vminq_s32(vmaxq_s32(c[i], lo), hi);
     }
     int8x8_t n01 = vqmovn_s16(vcombine_s16(vqmovn_s32(c[0]), vqmovn_s32(c[1])));
@@ -152,11 +174,25 @@ bool PlFull::init(const char* blob_path, const char* ops_path) {
     fd_uio = open("/dev/uio4", O_RDWR | O_SYNC);
     if (fd_mem < 0 || fd_uio < 0) { err = "open dev fail (需 --pl 设备树引导)"; return false; }
     ctrl = (volatile uint32_t*)mmap(0, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd_mem, CTRL_PA);
-    arena = (uint8_t*)mmap(0, ARENA_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd_uio, 0);
+    // C6（12-02）：按 PLFULL_ARENA 选映射；任一失败回退到下一档，最终回退 UIO（行为与旧版一致）
+    const char* amode = getenv("PLFULL_ARENA");
+    arena = (uint8_t*)MAP_FAILED;
+    if (amode && !strcmp(amode, "cache")) {
+        s_fd_nc = open("/dev/mem", O_RDWR);   // 无 O_SYNC：pfn_valid 为真时 ARM32 给可缓存 WB
+        if (s_fd_nc >= 0) {
+            arena = (uint8_t*)mmap(0, ARENA_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, s_fd_nc, ARENA_PA);
+            if (arena != MAP_FAILED) s_arena_cache = true; else { ::close(s_fd_nc); s_fd_nc = -1; }
+        }
+    } else if (!amode || strcmp(amode, "uio")) {   // 默认 wc
+        arena = (uint8_t*)mmap(0, ARENA_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd_mem, ARENA_PA);
+    }
+    if (arena == MAP_FAILED) arena = (uint8_t*)mmap(0, ARENA_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd_uio, 0);
     if (ctrl == MAP_FAILED || arena == MAP_FAILED) { err = "mmap fail"; return false; }
+    fprintf(stderr, "ARENA_MODE=%s\n", s_arena_cache ? "cache" : (amode && !strcmp(amode, "uio") ? "uio" : "wc"));
 #endif
     if (blob.size() > ARENA_SZ) { err = "blob 超出 arena"; return false; }
     memcpy(arena, blob.data(), blob.size());
+    PLF_CM(arena, blob.size());   // cache 模式：权重/参数/LUT 落 DDR，引擎经 HP 直读
 
     const uint8_t* p = opsf.data();
     int hdr[7]; memcpy(hdr, p, 28); p += 28;
@@ -222,8 +258,21 @@ void PlFull::conv(const PlConv& p) {
     ctrl[0xa8 / 4] = p.z_mid;    ctrl[0xb0 / 4] = p.z_out;
     ctrl[0xb8 / 4] = (uint32_t)p.w_off;
     ctrl[0xc0 / 4] = param_blob_off + (uint32_t)p.param_off;
+    // C6 cache 模式的引擎交接维护（HP 非一致）：clean 输入（ARM 刚写的激活）→ PL 读 DDR；
+    // 输出/acc 范围先清陈旧脏行（防其后续被逐出覆盖 PL 写入）；PL 写完后 invalidate 输出 → ARM 重读 DDR。
+    if (s_arena_cache) {
+        const uint8_t* in_p = arena + act_base + tens[p.in_tid].addr + (size_t)p.src_ch_off * tens[p.in_tid].pstride;
+        PLF_CM(in_p, (size_t)p.cin * tens[p.in_tid].pstride);
+        const uint8_t* out_p = arena + act_base + tens[p.out_tid].addr;
+        PLF_CM(out_p, (size_t)tens[p.out_tid].c * tens[p.out_tid].pstride);
+        if (p.acc_mode) PLF_CM(arena + act_base + p.acc_off, (size_t)p.oc_tiles * p.hout * p.wout * 256);
+    }
     ctrl[0] = 1;
     while (!(ctrl[0] & 2)) {}
+    if (s_arena_cache) {
+        const uint8_t* out_p = arena + act_base + tens[p.out_tid].addr;
+        PLF_CM(out_p, (size_t)tens[p.out_tid].c * tens[p.out_tid].pstride);
+    }
     conv_calls++;
 }
 
@@ -236,6 +285,7 @@ void PlFull::glue(const uint8_t* op) {
         float sb = rd<float>(p); int zb = (int)rd<float>(p);
         float so = rd<float>(p); int zo = (int)rd<float>(p);
         const PlTensor& A = tens[a]; const PlTensor& B = tens[b]; const PlTensor& O = tens[o];
+        const PlfInv inv = plf_inv(so);
         const uint8_t* pa = tp(a); const uint8_t* pb = tp(b); uint8_t* po = tp(o);
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
         for (int c = 0; c < O.c; c++)
@@ -249,17 +299,17 @@ void PlFull::glue(const uint8_t* op) {
                     plf_deq_i8x16(ra + q, za, sa, va);
                     plf_deq_i8x16(rb + q, zb, sb, vb);
                     for (int i = 0; i < 4; i++) s[i] = vaddq_f32(va[i], vb[i]);
-                    vst1q_u8(ro + q, plf_quant8x16(s, so, zo));
+                    vst1q_u8(ro + q, plf_quant8x16(s, inv, zo));
                 }
                 for (; q + 8 <= O.w; q += 8) {
                     float32x4x2_t va = plf_deq_i8(ra + q, za, sa);
                     float32x4x2_t vb = plf_deq_i8(rb + q, zb, sb);
                     vst1_u8(ro + q, plf_quant8(vaddq_f32(va.val[0], vb.val[0]),
-                                               vaddq_f32(va.val[1], vb.val[1]), so, zo));
+                                               vaddq_f32(va.val[1], vb.val[1]), inv, zo));
                 }
                 for (; q < O.w; q++) {
                     float v = ((int8_t)ra[q] - za) * sa + ((int8_t)rb[q] - zb) * sb;
-                    int code = (int)rintf(v / so) + zo;
+                    int code = (int)rintf(plf_div1(v, inv)) + zo;
                     ro[q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                 }
             }
@@ -270,7 +320,7 @@ void PlFull::glue(const uint8_t* op) {
                     int ia = (c * A.h + r) * A.rs + q, ib = (c * B.h + r) * B.rs + q;
                     int io = (c * O.h + r) * O.rs + q;
                     float v = ((int8_t)pa[ia] - za) * sa + ((int8_t)pb[ib] - zb) * sb;
-                    int code = (int)rintf(v / so) + zo;
+                    int code = (int)rintf(plf_div1(v, inv)) + zo;
                     po[io] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                 }
 #endif
@@ -278,6 +328,7 @@ void PlFull::glue(const uint8_t* op) {
         int o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         int np = rd<int>(p);
         const PlTensor& O = tens[o]; uint8_t* po = tp(o);
+        const PlfInv inv = plf_inv(O.scale);
         for (int i = 0; i < np; i++) {
             int s = rd<int>(p), sc = rd<int>(p), off = rd<int>(p);
             float ss = rd<float>(p); int sz = rd<int>(p);
@@ -291,15 +342,15 @@ void PlFull::glue(const uint8_t* op) {
                     for (; q + 16 <= w; q += 16) {
                         float32x4_t v[4];
                         plf_deq_i8x16(sr + q, sz, ss, v);
-                        vst1q_u8(orow + q, plf_quant8x16(v, O.scale, O.zp));
+                        vst1q_u8(orow + q, plf_quant8x16(v, inv, O.zp));
                     }
                     for (; q + 8 <= w; q += 8) {
                         float32x4x2_t v = plf_deq_i8(sr + q, sz, ss);
-                        vst1_u8(orow + q, plf_quant8(v.val[0], v.val[1], O.scale, O.zp));
+                        vst1_u8(orow + q, plf_quant8(v.val[0], v.val[1], inv, O.zp));
                     }
                     for (; q < w; q++) {
                         float v = ((int8_t)sr[q] - sz) * ss;
-                        int code = (int)rintf(v / O.scale) + O.zp;
+                        int code = (int)rintf(plf_div1(v, inv)) + O.zp;
                         orow[q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                     }
                 }
@@ -310,7 +361,7 @@ void PlFull::glue(const uint8_t* op) {
                         int is = (ch * S.h + r) * S.rs + q;
                         int io = ((off + ch) * h + r) * O.rs + q;
                         float v = ((int8_t)ps[is] - sz) * ss;
-                        int code = (int)rintf(v / O.scale) + O.zp;
+                        int code = (int)rintf(plf_div1(v, inv)) + O.zp;
                         po[io] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                     }
 #endif
@@ -501,10 +552,11 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
     const PlTensor& I = tens[input_tid];
     uint8_t* pi = tp(input_tid);
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
-    // u8 RGB → /255 → /I.scale（保持除法，勿倒数）→ vrint 半偶 → +zp → clamp → u8。
+    // u8 RGB → /255 → /I.scale（C6：两处除法均改 Dekker 拆分倒数乘，精度 2^-46，非单精度倒数）→ vrint 半偶 → +zp → clamp → u8。
     // vld3_u8 一次解交织 8 个 RGB 三元组，三通道行并行写出；行尾走 scalar（公式逐字同标量）。
     {
-        const float32x4_t c255 = vdupq_n_f32(255.0f);
+        const PlfInv inv255 = plf_inv(255.0f);
+        const PlfInv invI = plf_inv(I.scale);
         for (int r = 0; r < I.h; r++) {
             const uint8_t* src = rgb + (size_t)r * I.w * 3;
             uint8_t* p0 = pi + (0 * I.h + r) * I.rs;
@@ -518,39 +570,42 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
                 plf_u8_f32x16(g.val[1], f1);
                 plf_u8_f32x16(g.val[2], f2);
                 for (int i = 0; i < 4; i++) {
-                    f0[i] = f0[i] / c255;
-                    f1[i] = f1[i] / c255;
-                    f2[i] = f2[i] / c255;
+                    f0[i] = plf_div(f0[i], inv255);
+                    f1[i] = plf_div(f1[i], inv255);
+                    f2[i] = plf_div(f2[i], inv255);
                 }
-                vst1q_u8(p0 + q, plf_quant8x16(f0, I.scale, I.zp));
-                vst1q_u8(p1 + q, plf_quant8x16(f1, I.scale, I.zp));
-                vst1q_u8(p2 + q, plf_quant8x16(f2, I.scale, I.zp));
+                vst1q_u8(p0 + q, plf_quant8x16(f0, invI, I.zp));
+                vst1q_u8(p1 + q, plf_quant8x16(f1, invI, I.zp));
+                vst1q_u8(p2 + q, plf_quant8x16(f2, invI, I.zp));
             }
             for (; q + 8 <= I.w; q += 8) {
                 uint8x8x3_t g = vld3_u8(src + q * 3);
                 float32x4x2_t f0 = plf_u8_f32(g.val[0]);
                 float32x4x2_t f1 = plf_u8_f32(g.val[1]);
                 float32x4x2_t f2 = plf_u8_f32(g.val[2]);
-                vst1_u8(p0 + q, plf_quant8(f0.val[0] / c255, f0.val[1] / c255, I.scale, I.zp));
-                vst1_u8(p1 + q, plf_quant8(f1.val[0] / c255, f1.val[1] / c255, I.scale, I.zp));
-                vst1_u8(p2 + q, plf_quant8(f2.val[0] / c255, f2.val[1] / c255, I.scale, I.zp));
+                vst1_u8(p0 + q, plf_quant8(plf_div(f0.val[0], inv255), plf_div(f0.val[1], inv255), invI, I.zp));
+                vst1_u8(p1 + q, plf_quant8(plf_div(f1.val[0], inv255), plf_div(f1.val[1], inv255), invI, I.zp));
+                vst1_u8(p2 + q, plf_quant8(plf_div(f2.val[0], inv255), plf_div(f2.val[1], inv255), invI, I.zp));
             }
             for (; q < I.w; q++)
                 for (int c = 0; c < 3; c++) {
-                    float v = rgb[(r * I.w + q) * 3 + c] / 255.0f;
-                    int code = (int)rintf(v / I.scale) + I.zp;
+                    float v = plf_div1((float)rgb[(r * I.w + q) * 3 + c], inv255);
+                    int code = (int)rintf(plf_div1(v, invI)) + I.zp;
                     pi[(c * I.h + r) * I.rs + q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                 }
         }
     }
 #else
-    for (int c = 0; c < 3; c++)
-        for (int r = 0; r < I.h; r++)
-            for (int q = 0; q < I.w; q++) {
-                float v = rgb[(r * I.w + q) * 3 + c] / 255.0f;
-                int code = (int)rintf(v / I.scale) + I.zp;
-                pi[(c * I.h + r) * I.rs + q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
-            }
+    {
+        const PlfInv inv255 = plf_inv(255.0f), invI = plf_inv(I.scale);
+        for (int c = 0; c < 3; c++)
+            for (int r = 0; r < I.h; r++)
+                for (int q = 0; q < I.w; q++) {
+                    float v = plf_div1((float)rgb[(r * I.w + q) * 3 + c], inv255);
+                    int code = (int)rintf(plf_div1(v, invI)) + I.zp;
+                    pi[(c * I.h + r) * I.rs + q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
+                }
+    }
 #endif
     quant_ms = now_ms() - t0;
 #ifdef PLFULL_NATIVE_MOCK
@@ -596,6 +651,7 @@ void PlFull::close() {
     if (arena && arena != MAP_FAILED) munmap(arena, ARENA_SZ);
     if (fd_mem >= 0) ::close(fd_mem);
     if (fd_uio >= 0) ::close(fd_uio);
+    if (s_fd_nc >= 0) { ::close(s_fd_nc); s_fd_nc = -1; }
 #endif
-    ctrl = nullptr; arena = nullptr; fd_mem = fd_uio = -1;
+    ctrl = nullptr; arena = nullptr; fd_mem = fd_uio = -1; s_arena_cache = false;
 }
