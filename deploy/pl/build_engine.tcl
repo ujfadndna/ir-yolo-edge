@@ -39,11 +39,25 @@ if {[file exists $proj]} {
     update_compile_order -fileset sources_1
     # RTL 内部 FSM 状态数变了 → BD 生成的 wrapper 里的命名参数覆写失效
     # （ap_ST_fsm_stateN does not exist，实测 ERROR Synth 8-7136），
-    # 必须 update_module_reference 重生成 wrapper；eng0 端口接口未变，连接不受影响
-    if {[llength [get_bd_cells -quiet eng0]] > 0} {
-        update_module_reference [get_bd_cells eng0]
-        generate_target all [get_files engine_top.bd]
+    # 必须 update_module_reference 重生成 wrapper；eng0 端口接口未变，连接不受影响。
+    # 三个 2020.2 实锤（12-01 F2 重建踩过）：
+    #  ① open_project 后 BD 不在内存，get_bd_cells 返回空 → 旧守卫 [llength [get_bd_cells eng0]]>0 恒假，刷新被整个跳过；
+    #  ② 必须用 [get_ips engine_top_eng0_0] 形式：[get_bd_cells eng0] 形式抛空错误 {} 且不干活（加 -quiet 返回 0 也不干活）；
+    #  ③ get_ips 形式干完活后把写出的 .xci 路径当命令求值，错误逃出 catch 中止整个脚本（source 上下文同样）；
+    #     加 -quiet 则既刷新又不中止。-quiet 也会吞掉真实失败，故以 report_ip_status 的 eng0 行 Up-to-date 作判定，
+    #     失败立即退场，不等 30 分钟综合才报 8-7136。
+    open_bd_design [get_files engine_top.bd]
+    set umr_msg ""
+    catch {update_module_reference -quiet [get_ips engine_top_eng0_0]} umr_msg
+    set st [report_ip_status -return_string -quiet]
+    set eng0_row ""
+    foreach l [split $st "\n"] { if {[string match "*engine_top_eng0_0*" $l]} { set eng0_row $l } }
+    if {![string match "*Up-to-date*" $eng0_row]} {
+        puts "MODULE_REF_STALE: $eng0_row ($umr_msg)"; batch_exit 1 na
     }
+    puts "MODULE_REF_UP_TO_DATE"
+    generate_target all [get_files engine_top.bd]
+    save_bd_design
     if {[llength [get_runs -quiet engine_top_eng0_0_synth_1]] > 0} {
         reset_run engine_top_eng0_0_synth_1
         puts "ENG0_OOC_RESET"
