@@ -78,11 +78,13 @@ class PlSim:
         # 所有部分和都是 |·| ≤ K*127*128 < 2^53 的整数，float64 可精确表示，已对拍验证。
         cols = win.transpose(0, 3, 4, 1, 2).reshape(cin * k * k, -1).astype(np.float64)
         outv = self.view(p["out"])
-        # DDR 是整层 k-major (K, oc_tiles*LANES)，不是按 tile 分段——取本 tile 的列
-        wall = self.w[p["w_off"]:p["w_off"] + p["K"] * p["oc_tiles"] * self.lanes]
-        wall = wall.reshape(p["K"], p["oc_tiles"] * self.lanes)
+        # DDR 是分段行布局：每 kk 行含 oc_tiles 个 pcw 段（段首是该 tile 的 LANES 个真实通道）。
+        # 取本 tile 的列：列偏移 = tile*pcw（pcw = wstride // oc_tiles）
+        pcw = p["wstride"] // p["oc_tiles"]
+        wall = self.w[p["w_off"]:p["w_off"] + p["K"] * p["wstride"]]
+        wall = wall.reshape(p["K"], p["wstride"])
         for tile in range(p["oc_tiles"]):
-            wt = wall[:, tile * self.lanes:(tile + 1) * self.lanes].T.astype(np.float64)
+            wt = wall[:, tile * pcw : (tile + 1) * pcw][:, : self.lanes].T.astype(np.float64)
             acc = (wt @ cols).astype(np.int32)
             if keep_acc:
                 self.last_acc[(op["param"], tile)] = acc.copy()

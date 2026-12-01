@@ -12,7 +12,13 @@
 #include <ap_int.h>
 #include "pl_requant.h"
 
-#define LANES 64
+#define LANES 48
+// 48 = 64 的降密度版（第 11 轮）：LANES=64 时 DSP 94%/BRAM 88%/LUT 81% 三重高压，
+// 四种布线指令（默认/AggressiveExplore/SpreadLogic_high×2）全部无法收敛（overlap 停 200-800）。
+// AR #66314：>80% LUT 极难布线，DSP/BRAM 超占用同样致拥塞——降利用率是唯一结构性解。
+// 代价：算力地板 158→211ms，L0 预算仍可达（65% 效率 ≈ 325ms + 胶水 ≈ 400ms < 450ms 门）。
+// 注意 LANES=48 非 32 倍数：权重行宽 pcw = ceil(pad_c/32)*32 字节（行尾零填充），
+// 载入时 j*32+b >= LANES 的通道守护跳过（DDR 里那些字节是导出器的零填充）。
 // K_MAX=2048：w 每银行 2048 字节恰好是 BRAM18 的 2K×9 模式，仍 1 片（2304 会溢出到 2 片，
 // 实测多吃 64 片 BRAM18 直接超预算）。cin=256 的 3x3 层（2 个检测头，K=2304）由导出器
 // 拆成两次 cin=128 调用 + int32 部分和（acc_mode 1=写部分和 2=读回累加），经 acc_buf 走 DDR。
@@ -117,19 +123,24 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     }
 
     for (int t = 0; t < oc_tiles; t++) {
-        // 权重 DDR 布局：整层 k-major (K, oc_tiles*LANES)，一个字装 32 个 oc 的同一个 k
+        // 权重 DDR 布局：整层 k-major (K, oc_tiles*pcw)，每 tile 行宽 pcw 字节
+        // （pad_c 向上对齐 32B；LANES=48 非 32 倍数，行尾零填充到字边界）。
+        // 一个 256 位字装 32 个 oc 的同一个 k；j*32+b >= LANES 的通道是零填充，跳过写。
         const int K = cin * k * k;
+        const int pad_c = oc_tiles * LANES;
+        const int pcw = (LANES + 31) & ~31;   // 每 tile 段宽 64B（与导出器 wpad 段宽一致）
+        const int wj = pcw / 32;              // 每 tile 段的字数 = 2
         for (int kk = 0; kk < K; kk++) {
-            for (int j = 0; j < LANES / 32; j++) {
+            for (int j = 0; j < wj; j++) {
 #pragma HLS PIPELINE II=1
-                ap_uint<256> word = wp[w_off / 32 + (kk * oc_tiles + t) * (LANES / 32) + j];
+                ap_uint<256> word = wp[w_off / 32 + (kk * oc_tiles + t) * wj + j];
                 for (int b = 0; b < 32; b++) {
 #pragma HLS UNROLL
-                    w[j * 32 + b][kk] = (ap_int<8>)word.range(b * 8 + 7, b * 8);
+                    int lane = j * 32 + b;
+                    if (lane < LANES) w[lane][kk] = (ap_int<8>)word.range(b * 8 + 7, b * 8);
                 }
             }
         }
-        const int pad_c = oc_tiles * LANES;
         for (int j = 0; j < LANES / 8; j++) {
 #pragma HLS PIPELINE II=1
             ap_uint<256> bw = wp[p_off / 32 + (t * LANES) / 8 + j];
@@ -204,7 +215,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     // 用 p 会反复覆写/读错暂存区前 80 个字（csim 已踩）。
                     for (int g = 0; g < LANES / 8; g++) {
 #pragma HLS PIPELINE II=1
-                        ap_uint<256> pw = acc_buf[gp * (LANES / 8) + g];
+                        ap_uint<256> pw = acc_buf[(t * P + gp) * (LANES / 8) + g];
                         for (int u = 0; u < 8; u++) {
 #pragma HLS UNROLL
                             acc[g * 8 + u] = (ap_int<32>)pw.range(u * 32 + 31, u * 32);
@@ -267,7 +278,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS UNROLL
                             pw.range(u * 32 + 31, u * 32) = (ap_int<32>)acc[g * 8 + u];
                         }
-                        acc_buf[gp * (LANES / 8) + g] = pw;
+                        acc_buf[(t * P + gp) * (LANES / 8) + g] = pw;
                     }
                 } else {
                 for (int j = 0; j < LANES; j += RQ) {

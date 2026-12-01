@@ -32,7 +32,8 @@ from onnx import shape_inference
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plq import act_domain, quantize_multiplier, silu_lut
 
-LANES = 64
+LANES = 48   # 64 的降密度版（第 11 轮）：DSP 94%/BRAM 88%/LUT 81% 三重高压不可布通
+             # （四种布线指令均失败，AR #66314）；48 路后全部退到 ≤75%，算力地板 211ms 仍达标
 ARENA_BASE = 0x3F000000
 ARENA_SIZE = 0x1000000
 
@@ -352,8 +353,17 @@ def main():
             mult = s_w * s_in / s_mid
             qs, shs = zip(*[quantize_multiplier(float(v)) for v in mult])
             pad_c = (cout + LANES - 1) // LANES * LANES
-            wpad = np.zeros((pad_c, K), dtype=np.int8)
-            wpad[:cout] = wflat
+            oc_tiles = pad_c // LANES
+            # 分段行布局：每 tile 独立段（段宽 = LANES 对齐到 32B = 64B，段尾零填充；
+            # LANES=48 非 32 倍数，引擎按字载入需要段起点 32B 对齐）。
+            # 引擎按 (kk*oc_tiles + t)*wj + j 寻址（wj = pcw/32 = 2），与此布局一一对应。
+            pcw = (LANES + 31) // 32 * 32
+            wstride_w = oc_tiles * pcw
+            wpad = np.zeros((wstride_w, K), dtype=np.int8)
+            for t in range(oc_tiles):
+                wlo = t * LANES
+                nv = min(LANES, cout - wlo)
+                wpad[t * pcw : t * pcw + nv] = wflat[wlo : wlo + nv]
             # 拆分：K 超过引擎的 K_MAX（2048）时把 cin 对半拆成两次调用 + int32 部分和。
             # 只有 2 个 cin=256 3x3 头层（K=2304）命中。W 一次追加（k-major 连续，
             # 前半 = 调用 A，后半 = 调用 B）；参数块只在第二次调用用到 requant。
@@ -384,11 +394,12 @@ def main():
                     cin=cin_r, cout=cout, hin=hin, win=win, hout=hout, wout=wout,
                     k=k, stride=stride, pad=pad,
                     K=cin_r * k * k, oc_tiles=pad_c // LANES,
+                    wstride=wstride_w, pcw=pcw,
                     p_off=po,
                     src_ch_off=0 if r_i == 0 else cin1,
                     acc_mode=0 if nrec == 1 else (1 if r_i == 0 else 2),
                     acc_key=n.name if nrec > 1 else None,
-                    w_off=woff[-1] + (r_i * cin1 * k * k * pad_c if r_i else 0),
+                    w_off=woff[-1] + (r_i * cin1 * k * k * wstride_w if r_i else 0),
                     s_in=s_in, z_in=z_in, s_mid=s_mid, z_mid=z_mid,
                     s_out=scale[out_t], z_out=zp[out_t],
                     in_addr=arena[src], out_addr=arena[out_t],

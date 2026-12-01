@@ -72,7 +72,7 @@ def main():
                                    np.zeros(pad_n - len(outb), dtype=np.uint8)])
         else:
             outb = pad32(pack_rows(sim.view(p["out"]), cout, h, w))
-        wt = pad32(sim.w[p["w_off"]:p["w_off"] + p["oc_tiles"] * lanes * p["K"]])
+        wt = pad32(sim.w[p["w_off"]:p["w_off"] + p["oc_tiles"] * p["wstride"] * p["K"]])
         psz = 3 * 4 * pad_c + 256
         prm = pad32(blob[p["param_off"]:p["param_off"] + psz])
         wp = np.concatenate([wt, prm])          # 引擎只有一个 wp 口：权重在前、参数在后
