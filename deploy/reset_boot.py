@@ -32,6 +32,22 @@ DTB = "ir-yolo-edge.dtb"
 ROOT = "PARTUUID=6f1b1d8b-02"
 
 
+def detect_server_ip():
+    """本机在 192.168.1.0/24 上的实际地址（TFTP serverip / 连通性检查）。
+    历史上 PC 固定 .3，DHCP 换址后硬编码失效（2026-12-01 实测 PC=.4）。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.168.1.1", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "192.168.1.3"
+    finally:
+        s.close()
+
+
+SERVER_IP = detect_server_ip()
+
+
 def cap(s):
     data = s.read(65536)
     LOG.write(data)
@@ -185,7 +201,7 @@ def main():
     print("== 1b/6 U-Boot 网络环境（仅本次会话有效，不 saveenv）==")
     wait_for(s, "Zynq>", 30, paced_cmd="setenv ipaddr 192.168.1.100")
     wait_for(s, "Zynq>", 30, paced_cmd="setenv netmask 255.255.255.0")
-    wait_for(s, "Zynq>", 30, paced_cmd="setenv serverip 192.168.1.3")
+    wait_for(s, "Zynq>", 30, paced_cmd="setenv serverip %s" % SERVER_IP)
 
     print("== 2/6 TFTP zImage (4.83MB) ==")
     ok, buf = wait_for(s, "Bytes transferred", 90, paced_cmd="tftpboot 0x%x zImage" % ZIMAGE_ADDR)
@@ -257,7 +273,7 @@ def main():
         out = exec_cmd(s, "uname -a", 0.8); print(out[-200:])
         out = exec_cmd(s, "ip link set eth0 up 2>/dev/null; ip addr add 192.168.1.100/24 dev eth0 2>/dev/null; ip addr show eth0", 1.2)
         print("NET:", out[-350:])
-        out = exec_cmd(s, "ping -c 2 192.168.1.3", 4.0); print("PING:", out[-160:])
+        out = exec_cmd(s, "ping -c 2 %s" % SERVER_IP, 4.0); print("PING:", out[-160:])
         out = exec_cmd(s, "ls /dev/uio* 2>/dev/null; echo UIO_CHECK_DONE", 0.8); print("UIO:", out[-120:])
         if os.path.exists(PUBKEY_PATH):
             with open(PUBKEY_PATH) as fh:
