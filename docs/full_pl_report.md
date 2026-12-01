@@ -1,17 +1,21 @@
 # 全量 PL 加速器：YOLOv8n 整网 64 卷积异构实现报告
 
-状态：**S3 关闭待 WNS 终判 / S4 板测待位流 / S5 待整网板测**（本文所有【待板测】标记对应这些空位）
-日期：2026-12-01　分支：`feat/full-pl-accelerator`
-迭代台账：`.memory/optimize_outcomes.md`（8 轮实验，每轮独立提交可回溯）
+状态：**S6 性能攻关进行中（12-02 深度版：位流 B 板测 PASS，整帧 540 ms / FPS 1.85，对 fp32 ncnn 2.48×；RTL 冻结 12-05）**
+日期：2026-12-02　分支：`feat/full-pl-accelerator`
+迭代台账：`.memory/optimize_outcomes.md`（8 轮实验）；12-01/12-02 深度版见 §10 与 `build/instrument/PROOF.md`
+
+> **刻度更正（12-01 深夜）**：§1–§9 为 50 MHz 口径下写成的历史记录。板端 FCLK0 实为 50 MHz（DIVISOR1 启动残留 ÷2），已修复（提交 0576a3c）。本文件 §0 的性能数字已按 100 MHz 更新，§1–§9 的拍数/收益预估均需 ÷2 读，以 §10 为准。
 
 ---
 
-## 0. 结论摘要
+## 0. 结论摘要（2026-12-02 更新）
 
-- 单层 PoC（v8）已板测验证：**8.25 ms / 0 误差 / 32 DSP，vs ARM NEON int8 17.1 ms ≈ 2.07×**（`docs/board_bringup.md`）。
-- 本轮把引擎泛化并覆盖**全部 63 个 PL 卷积**（拆分后 65 次调用），csim 对模拟器 golden **65 层 0 误差 / 3,554,100 元素**（`build/hls_engine_run6_log.txt`）。
-- 7z020 资源终值（Vivado placed 实测，`engine_top_wrapper_utilization_placed.rpt`）：**LUT 81.6% / BRAM 88.2% / DSP 94.1%**。
-- 端到端性能【待板测】，预算锚点：64 路 @100 MHz 算力地板 158 ms，目标效率 50–65% → PL 卷积 245–320 ms，端到端门 ≤450 ms。
+- 单层 PoC（v8）板测：8.25 ms（50 MHz 口径；@100 MHz 约 4.1 ms，未重测）。
+- 本轮把引擎泛化并覆盖**全部 63 个 PL 卷积**（拆分后 65 次调用），csim 对模拟器 golden **65 层 0 误差 / 3,554,100 元素**。
+- **整帧 540.4 ms / FPS 1.85**（bitstream B，12-02）：conv 311 + glue 176 + quant 14 + tail 39；vs ARM fp32 ncnn 1340 ms → **2.48×**；mAP50 板端 = 模拟器 = 0.3312，out0 与基线逐位相同。
+- 7z020 资源终值：**DSP 90/220（41%）、BRAM 123.5/140、LUT 57.7%、WNS +0.303 @100 MHz**。
+- 引擎 3.25 GMAC/s，**0.072 GOPS/DSP**（同芯片文献及格线 0.07 已站上；Zhai 2023 的 0.29 仍差 4×）。
+- conv 311 ms 构成（零拟合模型，rms 0.26 ms）：MAC 地板 201（65%）· 逐像素排水+胶水 56（18%）· 访存 48（15%）。
 
 ## 1. 瓶颈定位
 
@@ -100,3 +104,35 @@ vivado -mode batch -source deploy/pl/build_engine.tcl
 # 部署 + 板测（S4 逐层 + S5 整网）
 bash deploy/pl/engine_deploy.sh
 ```
+
+---
+
+## 10. 12-02 深度版性能攻关（先证明尺子准，再按模型动刀）
+
+**方法论**：仪器 + 零拟合模型 + 独立裁判先于动 RTL；每刀先在模型里出数字，改完由三源证明。完整证据索引：`build/instrument/PROOF.md`。
+
+### 10.1 独立裁判（不是自家模拟器）
+- ONNX Runtime `MatMulInteger`（独立 im2col）对 65 层 int32 累加：**1066 万元素 0 处不等**（`scripts/check_ort_conv.py`）。
+- RTL requant 逐行转写对 `plq.requantize`：**1.1 亿样本 0 处不等**；与真 gemmlowp 仅 8 处 ±1 码（向零截断 vs floor，设计已知；`scripts/check_requant_exhaustive.py`）。
+
+### 10.2 一手证据改写认知
+`report_utilization -hierarchical`（首次跑）：**192 个 DSP 里只有 48 个在做卷积**，~96 个是 FSM 索引乘法（`ic*STin`、`oy*RSi`、`goc*ST`…）被吸进 DSP48——第 11 轮把 LANES 降到 48 的"三重高压"里 DSP 那一重由此而来。
+
+### 10.3 位流 A（C1+C2+C3）：conv 547 → 361 ms
+- **C1 DSP 节食**：像素/块/tile 级约 20 处索引乘法改增量寄存器；每层一次的 10 个常量乘法改 32 拍移位加 `mul32u`。k=1/k=3 统一为一个 MAC 环（原两分支 MAC 不复用 → 96 个）。HLS DSP 列表恰为 64 个 `mac_muladd`。
+- **C2 LANES 48→64**：模型预测 MAC 地板 310→199（96 路只再省 3 ms 却超 BRAM）。导出器 `LANES=64`，96 tile。
+- **C3 RQ 2→4**：排水 35→28 拍/像素。
+- 板测：**361.2 ms**（模型 359.8，**−0.4%**），DSP 98，WNS +0.309。
+
+### 10.4 C6 ARM 胶水（零位流）：除法是算力瓶颈，不是访存
+微基准说非缓存 arena 慢 5×，但板测 glue 在 uio/wc/cache 三种映射下 210 ms 纹丝不动（cache 模式维护正确、输出逐位同）。真凶：逐 lane `VDIV.F32`（21 拍/lane）。**Dekker 拆分倒数**（双精度 1/so 拆 hi+lo，`v*hi+v*lo`，精度 2⁻⁴⁶）替换全部除法 → glue 210→176、quant 24.7→14.1，**out0 逐位不变**。剩余 176 ms 为 NEON 转换/算术吞吐（~11.7 拍/元素）。
+
+### 10.5 位流 B（F1+F4+F5）：conv 361 → 311 ms
+- **F1 权重 tile-major**：导出器/模拟器/ORT/mock/引擎五处同步，每 tile 的 K×2 字连续 → m_axi 可变长突发；权重字 **36.3 → 9.3 拍**。
+- **F4/F5 装载环扁平化**：行装填/预载的 ic 外层并入同一流水（块内计数回卷跳址），读时延重叠；lfw 30.4→12.8、inw 14.7→10.6。
+- 踩坑：扁平化权重环 `w[(i%2)*32+b][i/2]` 两下标皆随 i，HLS 保守串行化 **II=31** → 按奇偶拆 bank 半区 + `DEPENDENCE inter false` → II=1。
+- 板测：**311.1 ms**，DSP 90，WNS +0.303，TNS 0，DRC/方法学关键警告 0。
+
+### 10.6 剩余结构与下一轮
+conv 311 = MAC 地板 201（64 路 @100 MHz，接近结构地板）+ 逐像素排水/胶水 56 + 访存 48。整帧 540 里 **ARM glue 176 ms 已成最大单项（33%）**。
+下一轮优先级：① **胶水算子上 PL**（add/concat/maxpool/resize 的 requant 本质与引擎排出级同形，64 元素/拍，176→~5 ms）；② 升频（关键路径 9.70 ns，需 −23%，先 RQS）；③ 排水与 MAC 重叠（F3，56→~15）；④ 空 lane 浪费（lanes 重打包）。双 MAC 打包仍在其后。
