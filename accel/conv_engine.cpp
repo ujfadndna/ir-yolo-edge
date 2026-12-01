@@ -164,10 +164,13 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
             }
         }
 
+        // F2: oy0/rows 改计数器维护，删 base/wout 与 (n+wout-1)/wout 两个 36 拍 sdiv。
+        // 不变量：pblk = rpb*wout ⇒ base 恒为 wout 倍数 ⇒ n = imin(rpb, hout-oy0)*wout，
+        // 故 (n+wout-1)/wout == imin(rpb, hout-oy0)（整除恒等）；块尾 oy0 += rows ⇒ oy0 == base/wout。
+        int oy0 = 0;
         for (int base = 0; base < P; base += pblk) {
             const int n = imin(pblk, P - base);
-            const int oy0 = base / wout;
-            const int rows = (n + wout - 1) / wout;
+            const int rows = imin(rpb, hout - oy0);
             if (!resident) {
                 if (k == 1) {
                     volatile int v_nw = (rows * RSi) / 32;
@@ -185,10 +188,12 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     }
                 }
             }
+            // F2: oy/ox 随 p 增量维护（块首 ox=0, oy=oy0；ox 到 wout-1 归零并 oy+1），
+            // 删每像素 36 拍 sdiv。gp 保留给 acc_buf 寻址。
+            int oy = oy0;
+            int ox = 0;
             for (int p = 0; p < n; p++) {
                 const int gp = base + p;
-                const int oy = gp / wout;
-                const int ox = gp - oy * wout;
                 if (k == 3 && !resident) {
                     for (int ky = 0; ky < 3; ky++) {
                         int iy = oy * stride + ky - pad;
@@ -294,6 +299,8 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     }
                 }
                 }
+                // F2: 像素计数器步进（像素级无 continue/break，必定执行）
+                if (ox == wout - 1) { ox = 0; oy = oy + 1; } else { ox = ox + 1; }
             }
             // 输出按行写：行对齐存储 → 每输出字恰一次单字读；行尾 padding 与块尾字节清零。
             // acc_mode=1（写部分和）不写 int8 输出。
@@ -318,6 +325,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                 }
             }
             }
+            oy0 += rows;   // F2: 块计数器步进（rows 见块首）
         }
     }
 }
