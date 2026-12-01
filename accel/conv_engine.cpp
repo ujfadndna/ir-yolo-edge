@@ -19,8 +19,8 @@
 #define K_MAX 2048
 #define IN_MAX 57344
 #define PB_MAX 192   // 必须 ≥ 最大 wout(160)：3x3 按整行处理，块不对齐行边界会写错位
-#define RQ 4   // 8→4：砍一半 requant 实例与 64:1 参数 mux（LUT −~9K，Vivado 探针实测 107.8% 超限）；
-               // 代价 = 排出循环组数 8→16，小 1x1 层效率略降，3x3 主力层无感
+#define RQ 2   // 4→2：乘法核 8→4，ab_reg 的 CARRY4 进位链减半（第 9 轮 route 后 WNS −1.253 的病根
+               // 是 94% DSP 密度下的进位链拥塞）；排水组数 16→32，3x3 主力层 +1.4%、1x1 小层 +22%，预算内
 #define CW_MAX 8192
 // out_buf 行对齐打包字的最坏块字数：19 行 × 4 字 = 76（wout=10 的 1x1 层），取 80 覆盖
 #define OW_MAX 80
@@ -85,13 +85,22 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     const int P = hout * wout;
     const int RSi = (win + 31) & ~31;
     const int RSo = (wout + 31) & ~31;
-    const int STin = hin * RSi;
+    // 入口常量链拆拍：RSi→mul(hin*RSi)→mul(cin*STin)→icmp(resident) 两条 32x32 乘法
+    // 串在一拍里是综合关键路径（RSi_reg→icmp −2.1ns，RSi→rpb_reg→mul −1.4ns 同源）。
+    // volatile 强制调度器插寄存器边界，每链多一拍、每层调用多 ~6 周期，可忽略。
+    volatile int v_stin = hin * RSi;
+    const int STin = v_stin;
     const int ST = hout * RSo;
-    const int bytes = cin * STin;
+    volatile int v_bytes = cin * STin;
+    const int bytes = v_bytes;
     const int resident = bytes <= IN_MAX;
-    int rpb = imax(1, imin(PB_MAX / wout, IN_MAX / (cin * RSi)));
+    volatile int v_den = cin * RSi;
+    int rpb = imax(1, imin(PB_MAX / wout, IN_MAX / v_den));
     if (k == 3) rpb = 1;
-    const int pblk = rpb * wout;
+    volatile int v_astep = rpb * RSi;          // 非驻留 1x1 的每 ic 步长（字节）
+    const int astep_nres = v_astep;
+    volatile int v_pblk = rpb * wout;
+    const int pblk = v_pblk;
 
     if (resident) {
         int nw = bytes / 32;
@@ -150,12 +159,18 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
             const int rows = (n + wout - 1) / wout;
             if (!resident) {
                 if (k == 1) {
-                    int nw = (rows * RSi) / 32;
+                    volatile int v_nw = (rows * RSi) / 32;
+                    volatile int v_lw = astep_nres / 32;
+                    const int nw = v_nw, lw = v_lw;
+                    int wsrc = (oy0 * RSi) / 32;
+                    int wdst = 0;
                     for (int ic = 0; ic < cin; ic++) {
                         for (int i = 0; i < nw; i++) {
 #pragma HLS PIPELINE II=1
-                            lb[ic * ((rpb * RSi) / 32) + i] = in[(ic * STin + oy0 * RSi) / 32 + i];
+                            lb[wdst + i] = in[wsrc + i];
                         }
+                        wsrc += STin / 32;
+                        wdst += lw;
                     }
                 }
             }
@@ -202,11 +217,15 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     }
                 }
                 if (k == 1) {
+                    // 地址增量寄存器：原写法每周期算一次 ic*STin 的 32x32 乘法，
+                    // 是综合关键路径 RSi_reg→icmp（−2.1ns）的源头；改为每 ic 一次加法
+                    // （1 周期 loop-carried recurrence，II=1 不变），功能逐位等价
+                    int a = (resident ? oy * RSi : (oy - oy0) * RSi) + ox;
+                    const int astep = resident ? STin : astep_nres;
                     for (int ic = 0; ic < cin; ic++) {
 #pragma HLS PIPELINE II=1
-                        int idx = resident ? (ic * STin + oy * RSi + ox)
-                                           : (ic * (rpb * RSi) + (oy - oy0) * RSi + ox);
-                        ap_int<8> x = (ap_int<8>)lb[idx / 32].range((idx % 32) * 8 + 7, (idx % 32) * 8);
+                        ap_int<8> x = (ap_int<8>)lb[a / 32].range((a % 32) * 8 + 7, (a % 32) * 8);
+                        a += astep;
                         for (int oc = 0; oc < LANES; oc++) {
 #pragma HLS UNROLL
                             acc[oc] += w[oc][ic] * x;

@@ -7,6 +7,12 @@ cd $root
 set rtl $root/build/hls_engine/hls_engine_prj/sol1/syn/verilog
 if {![file exists $rtl/conv_engine.v]} { puts "RTL_MISSING: 先跑 vitis_hls -f accel/run_engine.tcl"; exit 1 }
 file mkdir build/engine-vivado
+# 断点续跑：工程存在则复用（PS7/互联的 OOC 综合缓存不被 create_project -force 杀掉），
+# 只重综合变更模块；否则全量创建
+set proj build/engine-vivado/engine_accel.xpr
+if {[file exists $proj]} {
+    open_project $proj
+} else {
 create_project -force engine_accel build/engine-vivado -part xc7z020clg400-2
 create_bd_design "engine_top"
 create_bd_cell -type ip -vlnv xilinx.com:ip:processing_system7 ps7
@@ -55,6 +61,17 @@ add_files -norecurse [file normalize build/engine-vivado/engine_accel.gen/source
 set_property top engine_top_wrapper [current_fileset]
 generate_target all [get_files engine_top.bd]
 export_ip_user_files -of_objects [get_files engine_top.bd] -no_script -sync -force -quiet
+}
+# 拥塞收敛策略（AMD AR #66314 + WP480 §congestion）：94% DSP / 88% BRAM / 81% LUT 的密度
+# 触发布线拥塞（第 9 轮 route 后 WNS -1.253，ab_reg CARRY4 链被拉长）。
+# Flow_AlternateRoutability = 拥塞优化综合（含 -no_lc）；Congestion_SpreadLogic_high = AltSpreadLogic 布局散开
+set_property STRATEGY Flow_AlternateRoutability [get_runs synth_1]
+set_property STRATEGY Congestion_SpreadLogic_high [get_runs impl_1]
+set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
+# 增量实现：以上一轮 routed.dcp 为引导（netlist 局部变化时省 ~50% impl 时间）
+set routed_dcp build/engine-vivado/engine_accel.runs/impl_1/engine_top_wrapper_routed.dcp
+if {[file exists $routed_dcp]} { set_property INCREMENTAL_CHECKPOINT $routed_dcp [get_runs impl_1] }
+reset_run synth_1
 launch_runs synth_1 -jobs 4
 wait_on_run synth_1
 if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} { puts "SYNTH_FAIL"; exit 1 }
