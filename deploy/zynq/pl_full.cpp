@@ -20,6 +20,7 @@ const char* plfull_dump_path = "";
 #include <time.h>
 
 #define CTRL_PA 0x43C00000
+#define ARENA_PA 0x3F000000u   // UIO4 reserved-memory 物理基址（ir-yolo-edge-pl.dts reg）
 #define ARENA_SZ 0x1000000
 
 static double now_ms() {
@@ -106,13 +107,16 @@ void PlFull::conv(const PlConv& p) {
     conv_calls++;
     return;
 #endif
-    uint32_t in_a = act_base + tens[p.in_tid].addr
+    // m_axi 指针寄存器 = 绝对物理地址（S4 驱动 engine_driver.c L56-59 写 BUF_PA+offset 可证）。
+    // arena 经 /dev/uio4 映射在 0x3F000000；w_off/param_off 保持相对 wp 指针的语义（引擎内部
+    // 用 wp[w_off/32+...] 索引），所以只需给四个指针加 ARENA_PA 基址。
+    uint32_t in_a = ARENA_PA + act_base + (uint32_t)tens[p.in_tid].addr
                   + (uint32_t)p.src_ch_off * (uint32_t)tens[p.in_tid].pstride;
-    uint32_t out_a = act_base + tens[p.out_tid].addr;
+    uint32_t out_a = ARENA_PA + act_base + (uint32_t)tens[p.out_tid].addr;
     ctrl[0x10 / 4] = in_a;  ctrl[0x14 / 4] = 0;
-    ctrl[0x1c / 4] = 0;     ctrl[0x20 / 4] = 0;   // wp = arena 基址（权重在 0，参数在 param_blob_off）
+    ctrl[0x1c / 4] = ARENA_PA; ctrl[0x20 / 4] = 0;   // wp = blob 基址（物理）
     ctrl[0x28 / 4] = out_a; ctrl[0x2c / 4] = 0;
-    ctrl[0x34 / 4] = act_base + (uint32_t)p.acc_off; ctrl[0x38 / 4] = 0;   // acc_buf：int32 部分和 scratch
+    ctrl[0x34 / 4] = ARENA_PA + act_base + (uint32_t)p.acc_off; ctrl[0x38 / 4] = 0;   // acc_buf
     /* 映射同 conv_engine_ctrl_s_axi.v：标量 8 字节一对，见 engine_driver.c 注释 */
     ctrl[0x40 / 4] = (uint32_t)p.acc_mode;
     ctrl[0x48 / 4] = p.cin;      ctrl[0x50 / 4] = p.cout;
