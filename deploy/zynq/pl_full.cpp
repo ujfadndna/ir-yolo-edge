@@ -43,6 +43,100 @@ template <class T> static T rd(const uint8_t*& p) {
     T v; memcpy(&v, p, sizeof(T)); p += sizeof(T); return v;
 }
 
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+// ===== 板端 NEON 路径（x86 mock 不编译此块；各算子 scalar 分支逐字保留在 #else）=====
+// ARMv7（Cortex-A9）NEON 无 VRINTN（ARMv8 起才有）、无向量 FDIV、无向量 VCVTR：
+//  - 半偶舍入用 VFP 标量 VCVTR.S32.F32（按 FPSCR.RMode 舍入；Linux 用户态恒 0 =
+//    round-half-even），与标量 (int)rintf(x) 逐位等价（溢出同为饱和，同族指令）。
+//  - v/so 保持除法：本工具链 arm_neon.h 无 vdivq_f32，用 GNU C 向量除法 v0/d，GCC
+//    展开为逐 lane 标量 VDIV.F32（IEEE 正确舍入，与标量逐位一致）；禁止 (1/so) 倒数乘。
+#include <arm_neon.h>
+
+static inline int32x4_t plf_rint_s32(float32x4_t v) {
+    float f[4]; int o[4];
+    vst1q_f32(f, v);
+    // 每条 asm 只含一条指令：读入与写出由同一指令完成（允许原地 s,s），
+    // 避免多指令 asm 无 "&" 早利标记时输出寄存器与未读输入寄存器重叠的错位。
+    __asm__ ("vcvtr.s32.f32 %0, %1" : "=t"(o[0]) : "t"(f[0]));
+    __asm__ ("vcvtr.s32.f32 %0, %1" : "=t"(o[1]) : "t"(f[1]));
+    __asm__ ("vcvtr.s32.f32 %0, %1" : "=t"(o[2]) : "t"(f[2]));
+    __asm__ ("vcvtr.s32.f32 %0, %1" : "=t"(o[3]) : "t"(f[3]));
+    return vld1q_s32(o);
+}
+
+// int8 行内 8 元素 → 两个 f32x4：vld1_s8 → vmovl×2 符号扩展到 s32；先在 s32 域减 zp
+//（精确整数减法，同标量 (int8)x - zp），精确转 f32（|v|≤383 << 2^24），再乘 scale
+//（顺序与标量一致：先减后乘，不重结合）
+static inline float32x4x2_t plf_deq_i8(const int8_t* p, int z, float s) {
+    int16x8_t w16 = vmovl_s8(vld1_s8(p));
+    float32x4_t sc = vdupq_n_f32(s);
+    float32x4x2_t r;
+    r.val[0] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(w16)), vdupq_n_s32(z))), sc);
+    r.val[1] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(w16)), vdupq_n_s32(z))), sc);
+    return r;
+}
+
+// u8 行内 8 元素 → 两个 f32x4（精确转换）
+static inline float32x4x2_t plf_u8_f32(uint8x8_t u) {
+    uint16x8_t w16 = vmovl_u8(u);
+    float32x4x2_t r;
+    r.val[0] = vcvtq_f32_u32(vmovl_u16(vget_low_u16(w16)));
+    r.val[1] = vcvtq_f32_u32(vmovl_u16(vget_high_u16(w16)));
+    return r;
+}
+
+// code = (int)rintf(v / so) + zo → clamp[-128,127] → (uint8_t) 截断：
+// (uint8_t)code 的字节 = code 的低 8 位位型（负数 wrap 到 [128,255]，非负不变），
+// 不是统一 +128 偏移！所以正确链 = vmax/vmin clamp → 精确窄化到 s8 → 位型重解释 u8；
+// 不在 clamp 前用 vqmovun 直接饱和（[-255,-129] 会错成 0 而不是 wrap 到 [1,127]）。
+static inline uint8x8_t plf_quant8(float32x4_t v0, float32x4_t v1, float so, int zo) {
+    float32x4_t d = vdupq_n_f32(so);
+    int32x4_t c0 = vaddq_s32(plf_rint_s32(v0 / d), vdupq_n_s32(zo));
+    int32x4_t c1 = vaddq_s32(plf_rint_s32(v1 / d), vdupq_n_s32(zo));
+    const int32x4_t lo = vdupq_n_s32(-128), hi = vdupq_n_s32(127);
+    c0 = vminq_s32(vmaxq_s32(c0, lo), hi);
+    c1 = vminq_s32(vmaxq_s32(c1, lo), hi);
+    return vreinterpret_u8_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(c0), vqmovn_s32(c1))));
+}
+
+// ===== 16 元素版本（arena 经 /dev/uio4 映射为非 cacheable，16B 单次 VLD1/VST1 可把
+// 事务数减半；语义与 8 元素版逐位一致，只是宽度不同）=====
+static inline void plf_deq_i8x16(const int8_t* p, int z, float s, float32x4_t out[4]) {
+    int8x16_t b8 = vld1q_s8(p);
+    int16x8_t w0 = vmovl_s8(vget_low_s8(b8));
+    int16x8_t w1 = vmovl_s8(vget_high_s8(b8));
+    float32x4_t sc = vdupq_n_f32(s);
+    int32x4_t zz = vdupq_n_s32(z);
+    out[0] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(w0)), zz)), sc);
+    out[1] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(w0)), zz)), sc);
+    out[2] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(w1)), zz)), sc);
+    out[3] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(w1)), zz)), sc);
+}
+
+static inline void plf_u8_f32x16(uint8x16_t u, float32x4_t out[4]) {
+    uint16x8_t w0 = vmovl_u8(vget_low_u8(u));
+    uint16x8_t w1 = vmovl_u8(vget_high_u8(u));
+    out[0] = vcvtq_f32_u32(vmovl_u16(vget_low_u16(w0)));
+    out[1] = vcvtq_f32_u32(vmovl_u16(vget_high_u16(w0)));
+    out[2] = vcvtq_f32_u32(vmovl_u16(vget_low_u16(w1)));
+    out[3] = vcvtq_f32_u32(vmovl_u16(vget_high_u16(w1)));
+}
+
+static inline uint8x16_t plf_quant8x16(const float32x4_t v[4], float so, int zo) {
+    float32x4_t d = vdupq_n_f32(so);
+    int32x4_t zz = vdupq_n_s32(zo);
+    const int32x4_t lo = vdupq_n_s32(-128), hi = vdupq_n_s32(127);
+    int32x4_t c[4];
+    for (int i = 0; i < 4; i++) {
+        c[i] = vaddq_s32(plf_rint_s32(v[i] / d), zz);
+        c[i] = vminq_s32(vmaxq_s32(c[i], lo), hi);
+    }
+    int8x8_t n01 = vqmovn_s16(vcombine_s16(vqmovn_s32(c[0]), vqmovn_s32(c[1])));
+    int8x8_t n23 = vqmovn_s16(vcombine_s16(vqmovn_s32(c[2]), vqmovn_s32(c[3])));
+    return vreinterpretq_u8_s8(vcombine_s8(n01, n23));
+}
+#endif
+
 bool PlFull::init(const char* blob_path, const char* ops_path) {
     std::vector<uint8_t> blob, opsf;
     if (!read_file(blob_path, blob)) { err = "blob read fail"; return false; }
@@ -143,6 +237,33 @@ void PlFull::glue(const uint8_t* op) {
         float so = rd<float>(p); int zo = (int)rd<float>(p);
         const PlTensor& A = tens[a]; const PlTensor& B = tens[b]; const PlTensor& O = tens[o];
         const uint8_t* pa = tp(a); const uint8_t* pb = tp(b); uint8_t* po = tp(o);
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+        for (int c = 0; c < O.c; c++)
+            for (int r = 0; r < O.h; r++) {
+                const int8_t* ra = (const int8_t*)pa + (c * A.h + r) * A.rs;
+                const int8_t* rb = (const int8_t*)pb + (c * B.h + r) * B.rs;
+                uint8_t* ro = po + (c * O.h + r) * O.rs;
+                int q = 0;
+                for (; q + 16 <= O.w; q += 16) {
+                    float32x4_t va[4], vb[4], s[4];
+                    plf_deq_i8x16(ra + q, za, sa, va);
+                    plf_deq_i8x16(rb + q, zb, sb, vb);
+                    for (int i = 0; i < 4; i++) s[i] = vaddq_f32(va[i], vb[i]);
+                    vst1q_u8(ro + q, plf_quant8x16(s, so, zo));
+                }
+                for (; q + 8 <= O.w; q += 8) {
+                    float32x4x2_t va = plf_deq_i8(ra + q, za, sa);
+                    float32x4x2_t vb = plf_deq_i8(rb + q, zb, sb);
+                    vst1_u8(ro + q, plf_quant8(vaddq_f32(va.val[0], vb.val[0]),
+                                               vaddq_f32(va.val[1], vb.val[1]), so, zo));
+                }
+                for (; q < O.w; q++) {
+                    float v = ((int8_t)ra[q] - za) * sa + ((int8_t)rb[q] - zb) * sb;
+                    int code = (int)rintf(v / so) + zo;
+                    ro[q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
+                }
+            }
+#else
         for (int c = 0; c < O.c; c++)
             for (int r = 0; r < O.h; r++)
                 for (int q = 0; q < O.w; q++) {
@@ -152,6 +273,7 @@ void PlFull::glue(const uint8_t* op) {
                     int code = (int)rintf(v / so) + zo;
                     po[io] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                 }
+#endif
     } else if (kind == 2) {    // concat：按通道偏移拷贝 + requant
         int o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         int np = rd<int>(p);
@@ -160,6 +282,28 @@ void PlFull::glue(const uint8_t* op) {
             int s = rd<int>(p), sc = rd<int>(p), off = rd<int>(p);
             float ss = rd<float>(p); int sz = rd<int>(p);
             const PlTensor& S = tens[s]; const uint8_t* ps = tp(s);
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+            for (int ch = 0; ch < sc; ch++)
+                for (int r = 0; r < h; r++) {
+                    const int8_t* sr = (const int8_t*)ps + (ch * S.h + r) * S.rs;
+                    uint8_t* orow = po + ((off + ch) * h + r) * O.rs;
+                    int q = 0;
+                    for (; q + 16 <= w; q += 16) {
+                        float32x4_t v[4];
+                        plf_deq_i8x16(sr + q, sz, ss, v);
+                        vst1q_u8(orow + q, plf_quant8x16(v, O.scale, O.zp));
+                    }
+                    for (; q + 8 <= w; q += 8) {
+                        float32x4x2_t v = plf_deq_i8(sr + q, sz, ss);
+                        vst1_u8(orow + q, plf_quant8(v.val[0], v.val[1], O.scale, O.zp));
+                    }
+                    for (; q < w; q++) {
+                        float v = ((int8_t)sr[q] - sz) * ss;
+                        int code = (int)rintf(v / O.scale) + O.zp;
+                        orow[q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
+                    }
+                }
+#else
             for (int ch = 0; ch < sc; ch++)
                 for (int r = 0; r < h; r++)
                     for (int q = 0; q < w; q++) {
@@ -169,12 +313,76 @@ void PlFull::glue(const uint8_t* op) {
                         int code = (int)rintf(v / O.scale) + O.zp;
                         po[io] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                     }
+#endif
         }
     } else if (kind == 3) {    // maxpool k5 s1 p2，补边用 -128（等价于 fp32 的 -inf）
         int s = rd<int>(p), o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         int k = rd<int>(p), st = rd<int>(p), pd = rd<int>(p);
         const PlTensor& S = tens[s]; const PlTensor& O = tens[o];
         const uint8_t* ps = tp(s); uint8_t* po = tp(o);
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+        if (st == 1 && k == 2 * pd + 1 && k <= 5) {
+            // 全向量化（含边界行/列）：每 chunk 16 个输出，(ky,kx) 平移向量用 vld1q×2 +
+            // vextq 组装；窗口位置越界的 lane（标量版是 continue 跳过）按补边 -128 语义
+            // vbslq 屏蔽成 -128 后再 vmaxq_s8——max 不变、逐位一致；中心元 (ky=kx=pd)
+            // 恒在界内，-128 不会伪造更大值。越界行整行取 -128（同 continue）。
+            // guard 保证 lo/hi 载入与 16B store 都落在本行 stride 内（跨行只可能读到
+            // 上一行 padding，且被 mask 掉），部署模型 w=10 一个 chunk 覆盖整行。
+            const int8x16_t NEG = vdupq_n_s8(-128);
+            for (int ch = 0; ch < c; ch++) {
+                const int8_t* base = (const int8_t*)ps + ch * S.h * S.rs;
+                uint8_t* orow0 = po + ch * h * O.rs;
+                for (int r = 0; r < h; r++) {
+                    int qv = 0;
+                    while (qv < w && qv + 16 <= O.rs && qv + 16 + 15 - pd < S.rs) {
+                        uint8_t mb[5][16];
+                        uint8x16_t msk[5];
+                        for (int kx = 0; kx < k; kx++) {
+                            for (int j = 0; j < 16; j++) {
+                                int pos = qv - pd + kx + j;
+                                mb[kx][j] = (pos < 0 || pos >= S.w) ? 0xff : 0;
+                            }
+                            msk[kx] = vld1q_u8(mb[kx]);
+                        }
+                        int8x16_t acc = NEG;
+                        for (int ky = 0; ky < k; ky++) {
+                            int iy = r + ky - pd;
+                            if (iy < 0 || iy >= S.h) continue;  // 整行越界：保持 -128，等价 continue
+                            const int8_t* row = base + iy * S.rs;
+                            int8x16_t vlo = vld1q_s8(row + qv - pd);
+                            int8x16_t vhi = vld1q_s8(row + qv - pd + 16);
+                            for (int kx = 0; kx < k; kx++) {
+                                // VEXT 的立即数必须是编译期常量：k<=5（guard 已保证），
+                                // 按 case 展开常量移位
+                                int8x16_t wv;
+                                switch (kx) {
+                                    case 0: wv = vextq_s8(vlo, vhi, 0); break;
+                                    case 1: wv = vextq_s8(vlo, vhi, 1); break;
+                                    case 2: wv = vextq_s8(vlo, vhi, 2); break;
+                                    case 3: wv = vextq_s8(vlo, vhi, 3); break;
+                                    default: wv = vextq_s8(vlo, vhi, 4); break;
+                                }
+                                acc = vmaxq_s8(acc, vbslq_s8(msk[kx], NEG, wv));
+                            }
+                        }
+                        vst1q_s8((int8_t*)orow0 + r * O.rs + qv, acc);
+                        qv += 16;
+                    }
+                    for (; qv < w; qv++) {
+                        int best = -128;
+                        for (int ky = 0; ky < k; ky++)
+                            for (int kx = 0; kx < k; kx++) {
+                                int iy = r * st + ky - pd, ix = qv * st + kx - pd;
+                                if (iy < 0 || iy >= S.h || ix < 0 || ix >= S.w) continue;
+                                int v = (int8_t)base[iy * S.rs + ix];
+                                if (v > best) best = v;
+                            }
+                        orow0[r * O.rs + qv] = (uint8_t)best;
+                    }
+                }
+            }
+        } else
+#endif
         for (int ch = 0; ch < c; ch++)
             for (int r = 0; r < h; r++)
                 for (int q = 0; q < w; q++) {
@@ -192,10 +400,36 @@ void PlFull::glue(const uint8_t* op) {
         int s = rd<int>(p), o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         const PlTensor& S = tens[s]; const PlTensor& O = tens[o];
         const uint8_t* ps = tp(s); uint8_t* po = tp(o);
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+        for (int ch = 0; ch < c; ch++)
+            for (int r = 0; r < h; r++) {
+                // 行复制 + 水平 ×2：vzip 将 src 连续 16/8 字节展开为 32/16 字节（偶奇成对
+                // 复制），与标量 out[q]=src[q>>1] 逐位一致；行尾不足向量宽度的走 scalar，
+                // 奇数宽度语义逐字保留（只读 src[0..(w-1)>>1]，与标量同范围）。
+                const uint8_t* sr = ps + (ch * S.h + (r >> 1)) * S.rs;
+                uint8_t* orow = po + (ch * h + r) * O.rs;
+                int q = 0;
+                for (; q + 32 <= w; q += 32) {
+                    uint8x16_t s16v = vld1q_u8(sr + (q >> 1));
+                    uint8x16x2_t z = vzipq_u8(s16v, s16v);
+                    vst1q_u8(orow + q, z.val[0]);
+                    vst1q_u8(orow + q + 16, z.val[1]);
+                }
+                for (; q + 16 <= w; q += 16) {
+                    uint8x8_t s8v = vld1_u8(sr + (q >> 1));
+                    uint8x8x2_t z = vzip_u8(s8v, s8v);
+                    vst1_u8(orow + q, z.val[0]);
+                    vst1_u8(orow + q + 8, z.val[1]);
+                }
+                for (; q < w; q++)
+                    orow[q] = sr[q >> 1];
+            }
+#else
         for (int ch = 0; ch < c; ch++)
             for (int r = 0; r < h; r++)
                 for (int q = 0; q < w; q++)
                     po[(ch * h + r) * O.rs + q] = ps[(ch * S.h + (r >> 1)) * S.rs + (q >> 1)];
+#endif
     }
 }
 
@@ -247,6 +481,50 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
     double t0 = now_ms();
     const PlTensor& I = tens[input_tid];
     uint8_t* pi = tp(input_tid);
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+    // u8 RGB → /255 → /I.scale（保持除法，勿倒数）→ vrint 半偶 → +zp → clamp → u8。
+    // vld3_u8 一次解交织 8 个 RGB 三元组，三通道行并行写出；行尾走 scalar（公式逐字同标量）。
+    {
+        const float32x4_t c255 = vdupq_n_f32(255.0f);
+        for (int r = 0; r < I.h; r++) {
+            const uint8_t* src = rgb + (size_t)r * I.w * 3;
+            uint8_t* p0 = pi + (0 * I.h + r) * I.rs;
+            uint8_t* p1 = pi + (1 * I.h + r) * I.rs;
+            uint8_t* p2 = pi + (2 * I.h + r) * I.rs;
+            int q = 0;
+            for (; q + 16 <= I.w; q += 16) {
+                uint8x16x3_t g = vld3q_u8(src + q * 3);
+                float32x4_t f0[4], f1[4], f2[4];
+                plf_u8_f32x16(g.val[0], f0);
+                plf_u8_f32x16(g.val[1], f1);
+                plf_u8_f32x16(g.val[2], f2);
+                for (int i = 0; i < 4; i++) {
+                    f0[i] = f0[i] / c255;
+                    f1[i] = f1[i] / c255;
+                    f2[i] = f2[i] / c255;
+                }
+                vst1q_u8(p0 + q, plf_quant8x16(f0, I.scale, I.zp));
+                vst1q_u8(p1 + q, plf_quant8x16(f1, I.scale, I.zp));
+                vst1q_u8(p2 + q, plf_quant8x16(f2, I.scale, I.zp));
+            }
+            for (; q + 8 <= I.w; q += 8) {
+                uint8x8x3_t g = vld3_u8(src + q * 3);
+                float32x4x2_t f0 = plf_u8_f32(g.val[0]);
+                float32x4x2_t f1 = plf_u8_f32(g.val[1]);
+                float32x4x2_t f2 = plf_u8_f32(g.val[2]);
+                vst1_u8(p0 + q, plf_quant8(f0.val[0] / c255, f0.val[1] / c255, I.scale, I.zp));
+                vst1_u8(p1 + q, plf_quant8(f1.val[0] / c255, f1.val[1] / c255, I.scale, I.zp));
+                vst1_u8(p2 + q, plf_quant8(f2.val[0] / c255, f2.val[1] / c255, I.scale, I.zp));
+            }
+            for (; q < I.w; q++)
+                for (int c = 0; c < 3; c++) {
+                    float v = rgb[(r * I.w + q) * 3 + c] / 255.0f;
+                    int code = (int)rintf(v / I.scale) + I.zp;
+                    pi[(c * I.h + r) * I.rs + q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
+                }
+        }
+    }
+#else
     for (int c = 0; c < 3; c++)
         for (int r = 0; r < I.h; r++)
             for (int q = 0; q < I.w; q++) {
@@ -254,6 +532,7 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
                 int code = (int)rintf(v / I.scale) + I.zp;
                 pi[(c * I.h + r) * I.rs + q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
             }
+#endif
     quant_ms = now_ms() - t0;
 #ifdef PLFULL_NATIVE_MOCK
     fprintf(stderr, "MOCKOP -1 kind -1 crc %08x\n",
