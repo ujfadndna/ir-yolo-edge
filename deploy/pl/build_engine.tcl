@@ -68,9 +68,14 @@ export_ip_user_files -of_objects [get_files engine_top.bd] -no_script -sync -for
 set_property STRATEGY Flow_AlternateRoutability [get_runs synth_1]
 set_property STRATEGY Congestion_SpreadLogic_high [get_runs impl_1]
 set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
-# 增量实现：以上一轮 routed.dcp 为引导（netlist 局部变化时省 ~50% impl 时间）
+# 增量实现：以上一轮 routed.dcp 为引导（netlist 局部变化时省 ~50% impl 时间）。
+# 注意：先拷到安全位置再引用——reset_run synth_1 级联重置 impl_1 时会删除其自身产物
+# （含 routed.dcp 本体），直接引用会被 launch_runs 以"文件不存在"拒绝（已踩）。
 set routed_dcp build/engine-vivado/engine_accel.runs/impl_1/engine_top_wrapper_routed.dcp
-if {[file exists $routed_dcp]} { set_property INCREMENTAL_CHECKPOINT $routed_dcp [get_runs impl_1] }
+if {[file exists $routed_dcp]} {
+    file copy -force $routed_dcp build/engine-vivado/guidance_routed.dcp
+    set_property INCREMENTAL_CHECKPOINT build/engine-vivado/guidance_routed.dcp [get_runs impl_1]
+}
 reset_run synth_1
 launch_runs synth_1 -jobs 4
 wait_on_run synth_1
