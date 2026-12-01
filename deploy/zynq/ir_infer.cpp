@@ -1183,8 +1183,12 @@ int main(int argc, char** argv) {
 #ifdef __linux__
         // --pl-full：A4 静态图探针可走 PL 整网引擎（63 conv 在 PL，胶水/尾部在 ARM）。
         // init 失败只打印并继续（fp32 回退），不退出。不带 --pl-full 时本块整体跳过，行为与旧版逐字节一致。
+        // imgsz 守卫：PL 链 320 原生，g_pf_on 只在 imgsz==320 时武装——本图分支与 .yuy2 分支共用该
+        // 开关（.yuy2 的 rgb 经 infer_pl/infer_arm_raw 进 extract_dets，无 imgsz 二次守卫），≠320 一律 fp32。
         if (a.pl_full) {
-            if (g_pf.init(a.pl_blob.c_str(), a.pl_ops.c_str())) {
+            if (a.imgsz != 320) {
+                fprintf(stderr, "[pl-full] skip: imgsz!=320 (pl 链固定 320)\n");
+            } else if (g_pf.init(a.pl_blob.c_str(), a.pl_ops.c_str())) {
                 g_pf_on = true;
                 fprintf(stderr, "[pl-full] ready\n");
             } else {
