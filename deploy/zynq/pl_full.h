@@ -34,6 +34,9 @@ struct PlFull {
     std::string err;
     size_t n_convs() const { return convs.size(); }
     size_t n_ops() const { return ops.size(); }
+    // 原生测试导出 act 区用（两端无害）
+    const uint8_t* act_ptr() const { return arena ? arena + act_base : 0; }
+    uint32_t act_base_addr() const { return act_base; }
 
 private:
     int fd_mem = -1, fd_uio = -1;
@@ -52,6 +55,10 @@ private:
     void conv(const PlConv& p);
     void glue(const uint8_t* op);
     void tail(float* out0);
+
+    // 原生（x86 PC）测试注入点：test_pl_full_native.cpp 定义，板端构建从不引用。
+    // PL_FULL_MOCK_CONV 未定义时这是空声明，零开销。
+    friend void plfull_mock_conv(PlFull& self, const PlConv& p);
 };
 
 #endif

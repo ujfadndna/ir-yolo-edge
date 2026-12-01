@@ -5,17 +5,27 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <chrono>
+#ifdef PLFULL_NATIVE_MOCK
+#include <malloc.h>  // 原生测试：无 POSIX mmap，arena 用 malloc 顶替
+unsigned int plfull_crc32(const unsigned char* p, size_t n);  // 实现在 test_pl_full_native.cpp
+// 原生测试注入的逐算子 dump 参数（main 里赋值）
+int plfull_dump_after_op = -1;
+const char* plfull_dump_path = "";
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include <time.h>
 
 #define CTRL_PA 0x43C00000
 #define ARENA_SZ 0x1000000
 
 static double now_ms() {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+    // steady_clock 与 CLOCK_MONOTONIC 同语义，两端通用
+    auto t = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration<double, std::milli>(t).count();
 }
 
 static bool read_file(const char* path, std::vector<uint8_t>& out) {
@@ -36,12 +46,20 @@ bool PlFull::init(const char* blob_path, const char* ops_path) {
     std::vector<uint8_t> blob, opsf;
     if (!read_file(blob_path, blob)) { err = "blob read fail"; return false; }
     if (!read_file(ops_path, opsf)) { err = "ops read fail"; return false; }
+#ifdef PLFULL_NATIVE_MOCK
+    // 原生测试：arena 用 malloc 顶替 /dev/mem+UIO 映射，ctrl 不需要
+    fd_mem = fd_uio = -2;  // 标记 mock 模式，close() 据此跳过 munmap
+    arena = (uint8_t*)malloc(ARENA_SZ);
+    ctrl = nullptr;
+    if (!arena) { err = "mock arena malloc fail"; return false; }
+#else
     fd_mem = open("/dev/mem", O_RDWR | O_SYNC);
     fd_uio = open("/dev/uio4", O_RDWR | O_SYNC);
     if (fd_mem < 0 || fd_uio < 0) { err = "open dev fail (需 --pl 设备树引导)"; return false; }
     ctrl = (volatile uint32_t*)mmap(0, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd_mem, CTRL_PA);
     arena = (uint8_t*)mmap(0, ARENA_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd_uio, 0);
     if (ctrl == MAP_FAILED || arena == MAP_FAILED) { err = "mmap fail"; return false; }
+#endif
     if (blob.size() > ARENA_SZ) { err = "blob 超出 arena"; return false; }
     memcpy(arena, blob.data(), blob.size());
 
@@ -83,6 +101,11 @@ bool PlFull::init(const char* blob_path, const char* ops_path) {
 }
 
 void PlFull::conv(const PlConv& p) {
+#ifdef PLFULL_NATIVE_MOCK
+    plfull_mock_conv(*this, p);
+    conv_calls++;
+    return;
+#endif
     uint32_t in_a = act_base + tens[p.in_tid].addr
                   + (uint32_t)p.src_ch_off * (uint32_t)tens[p.in_tid].pstride;
     uint32_t out_a = act_base + tens[p.out_tid].addr;
@@ -228,6 +251,10 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
                 pi[(c * I.h + r) * I.rs + q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
             }
     quant_ms = now_ms() - t0;
+#ifdef PLFULL_NATIVE_MOCK
+    fprintf(stderr, "MOCKOP -1 kind -1 crc %08x\n",
+            plfull_crc32(arena + act_base, ARENA_SZ - act_base));
+#endif
     for (size_t i = 0; i < ops.size(); i++) {
         const uint8_t* op = ops[i].data();
         int kind = *(const int*)op;
@@ -240,6 +267,17 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
             glue(op);
             glue_ms += now_ms() - a;
         }
+#ifdef PLFULL_NATIVE_MOCK
+        // 逐算子 CRC 对比模拟器，定位首个分叉算子（window = act 区 + 尾部补零到 arena 顶）
+        fprintf(stderr, "MOCKOP %zu kind %d crc %08x\n", i, kind,
+                plfull_crc32(arena + act_base, ARENA_SZ - act_base));
+        if (plfull_dump_after_op >= 0 && (int)i == plfull_dump_after_op && plfull_dump_path[0]) {
+            FILE* d = fopen(plfull_dump_path, "wb");
+            fwrite(arena + act_base, 1, ARENA_SZ - act_base, d);
+            fclose(d);
+            fprintf(stderr, "DUMPED_AFTER_OP %d\n", plfull_dump_after_op);
+        }
+#endif
     }
     double b = now_ms();
     tail(out0);
@@ -248,9 +286,14 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
 }
 
 void PlFull::close() {
+#ifdef PLFULL_NATIVE_MOCK
+    free(arena);
+    arena = nullptr;
+#else
     if (ctrl && ctrl != MAP_FAILED) munmap((void*)ctrl, 0x10000);
     if (arena && arena != MAP_FAILED) munmap(arena, ARENA_SZ);
     if (fd_mem >= 0) ::close(fd_mem);
     if (fd_uio >= 0) ::close(fd_uio);
+#endif
     ctrl = nullptr; arena = nullptr; fd_mem = fd_uio = -1;
 }
