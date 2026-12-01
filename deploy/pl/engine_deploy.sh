@@ -5,8 +5,17 @@
 #   --skip-full  只跑逐层对拍（S4），不跑整网（S5）
 set -e
 cd "$(dirname "$0")/../.."
-CC=D:/Xilinx/Vitis/2020.2/gnu/aarch32/nt/gcc-arm-linux-gnueabi/bin/arm-linux-gnueabihf-gcc.exe
-CXX=D:/Xilinx/Vitis/2020.2/gnu/aarch32/nt/gcc-arm-linux-gnueabi/bin/arm-linux-gnueabihf-g++.exe
+CC_DOS=D:/Xilinx/Vitis/2020.2/gnu/aarch32/nt/gcc-arm-linux-gnueabi/bin/arm-linux-gnueabihf-gcc.exe
+CXX_DOS=D:/Xilinx/Vitis/2020.2/gnu/aarch32/nt/gcc-arm-linux-gnueabi/bin/arm-linux-gnueabihf-g++.exe
+CC_NIX=/mnt/d/Xilinx/Vitis/2020.2/gnu/aarch32/nt/gcc-arm-linux-gnueabi/bin/arm-linux-gnueabihf-gcc.exe
+CXX_NIX=/mnt/d/Xilinx/Vitis/2020.2/gnu/aarch32/nt/gcc-arm-linux-gnueabi/bin/arm-linux-gnueabihf-g++.exe
+# 双模式（2026-12-01 实测）：Msys(Git Bash) 的 Windows ssh/工具用 D:/ 路径；
+# WSL bash 解析不了 C:/、D:/ 盘符路径，必须 /mnt/d/...（同 bssh.sh 的 askpass 修复）
+if [ "$(uname -o)" = "Msys" ]; then
+    CC="$CC_DOS"; CXX="$CXX_DOS"; PYBIN=python
+else
+    CC="$CC_NIX"; CXX="$CXX_NIX"; PYBIN=$(command -v python3 || command -v python)
+fi
 BIT=build/engine-vivado/engine_accel.runs/impl_1/engine_top_wrapper.bit
 LOAD=1; FULL=1
 for a in "$@"; do case "$a" in --no-load) LOAD=0 ;; --skip-full) FULL=0 ;; esac; done
@@ -18,7 +27,7 @@ echo "== 1/5 交叉编译 =="
 "$CXX" $F -std=c++14 -Ideploy/zynq deploy/zynq/test_pl_full.cpp deploy/zynq/pl_full.cpp -o build/test_pl_full
 
 echo "== 2/5 字节交换 =="
-[ "$LOAD" = 1 ] && python scripts/bit_byteswap.py "$BIT" build/engine.bin
+[ "$LOAD" = 1 ] && "$PYBIN" scripts/bit_byteswap.py "$BIT" build/engine.bin
 
 echo "== 3/5 部署 =="
 ST=build/engine_deploy
@@ -39,6 +48,6 @@ if [ "$FULL" = 1 ]; then
     $B "mkdir -p /root/conv/out && /root/conv/test_pl_full /root/conv/pl_blob.bin /root/conv/pl_ops.bin /root/conv/plfull_case /root/conv/out" 2>&1 | tee build/plfull_board_result.log
     mkdir -p build/plfull_board
     $B "cd /root/conv && tar -cf - out" | tar -C build/plfull_board -xf - --strip-components=1
-    python scripts/check_pl_full.py --out docs/metrics/metrics_pl_full_board.json
+    "$PYBIN" scripts/check_pl_full.py --out docs/metrics/metrics_pl_full_board.json
 fi
 grep -q "ENGINE_BOARD_ERR=0 " build/engine_board_result.log && echo "ENGINE_DEPLOY_PASS" || { echo "ENGINE_DEPLOY_FAIL"; exit 1; }
