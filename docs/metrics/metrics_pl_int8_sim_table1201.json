@@ -1,0 +1,16 @@
+{
+  "tag": "pl-int8-48wstride",
+  "subset": 300,
+  "seed": 42,
+  "imgsz": 320,
+  "mAP50": 0.47,
+  "per_class_ap": {
+    "class_0": 0.47
+  },
+  "fp32_ref_same_subset": 0.475,
+  "drop_pt": 0.5,
+  "out0_max_abs_diff": 489.091187,
+  "box_norm_max_diff": 1.52840996,
+  "gate_drop_le_3pt": "PASS",
+  "gate_mAP50_ge_0.45": "PASS"
+}

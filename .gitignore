@@ -39,3 +39,6 @@ third_party/
 tiny1b/
 # PL 加速器生成物（权重/参数二进制，可由 scripts/pl_quant_export.py 重建）
 export/*.npz
+
+# agent 记忆库本机私有部分（.claude/rules/ 其余文件入库共享）
+.claude/rules/local/
