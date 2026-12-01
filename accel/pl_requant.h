@@ -17,13 +17,27 @@ static inline ap_int<32> pl_sat32(ap_int<64> v) {
     return (ap_int<32>)v;
 }
 
+// 32×32→64 有符号乘，强制 2 拍：HLS 生成 mul_32s_32s_64_2_1（NUM_STAGE=2），
+// Vivado 把级联寄存 MREG/PREG 全部吸进 DSP48 → 消灭 P 输出→ab_reg 的裸 fabric 路径
+// （probe −0.233 的根因）。独立非内联函数——round 4 教训：2020.2 对 static inline
+// 函数内 BIND_OP 静默丢弃。LATENCY 区域版（11a）+2 拍被调度器放在 xs 上，mul 仍 1 拍。
+static ap_int<64> pl_mul64(ap_int<32> a, ap_int<32> b) {
+#pragma HLS INLINE off
+    ap_int<64> p;
+#pragma HLS BIND_OP variable=p op=mul latency=2
+    p = (ap_int<64>)a * (ap_int<64>)b;
+    return p;
+}
+
 static inline ap_int<8> pl_requant(ap_int<32> acc, ap_int<32> bias,
                                   ap_int<32> q31, ap_int<32> shift, ap_int<32> zp_out) {
     ap_int<32> x = pl_sat32((ap_int<64>)acc + (ap_int<64>)bias);
     int ls = shift > 0 ? (int)shift : 0;
     int rs = shift < 0 ? (int)(-shift) : 0;
     ap_int<32> xs = pl_sat32((ap_int<64>)x << ls);
-    ap_int<64> ab = (ap_int<64>)xs * (ap_int<64>)q31;
+    // 第 11 轮（时序）：mul 走 pl_mul64 强制 2 拍 DSP 级联流水；排出循环 II=1 不变、
+    // drained 时延 +2、值逐位不变。验证门：mul_32s_32s_64_2_1 生成、csim 65 层 0 误差。
+    ap_int<64> ab = pl_mul64(xs, q31);
     ap_int<64> nudge = (ab >= 0) ? (ap_int<64>)(1 << 30) : (ap_int<64>)(1 - (1 << 30));
     ap_int<64> num = ab + nudge;
     ap_int<64> absnum = num < 0 ? (ap_int<64>)(-num) : num;

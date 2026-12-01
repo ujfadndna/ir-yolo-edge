@@ -2,10 +2,21 @@
 # 探针实测分离口持续带宽 359MB/s，而 PoC 三口挤一个 3→1 互联进单 HP0 只有 124MB/s。
 # HLS m_axi 是 AXI4、PS7 HP 是 AXI3，必须经互联转换（直连报 BD 41-1285）。
 # 用法: vivado -mode batch -source deploy/pl/build_engine.tcl -nolog -nojournal
+#       （批处理需 set ENGINE_BATCH=1，保留 exit 语义）
+#       或 MCP 会话内: cd D:/Yolo_Red; source deploy/pl/build_engine.tcl（不退场，
+#       结果写 build/engine_build_status.txt，WNS/位流路径见 VERDICT 行）
+# 退出/落盘二合一：批处理 exit 带码，会话模式打印并写状态文件
+proc batch_exit {code wns} {
+    set fh [open build/engine_build_status.txt w]
+    puts $fh "VERDICT code=$code WNS=$wns"
+    close $fh
+    puts "BUILD_DONE_CODE $code WNS $wns"
+    if {[info exists ::env(ENGINE_BATCH)]} { exit $code }
+}
 set root D:/Yolo_Red
 cd $root
 set rtl $root/build/hls_engine/hls_engine_prj/sol1/syn/verilog
-if {![file exists $rtl/conv_engine.v]} { puts "RTL_MISSING: 先跑 vitis_hls -f accel/run_engine.tcl"; exit 1 }
+if {![file exists $rtl/conv_engine.v]} { puts "RTL_MISSING: 先跑 vitis_hls -f accel/run_engine.tcl"; batch_exit 1 na }
 file mkdir build/engine-vivado
 # 断点续跑：工程存在则复用（PS7/互联的 OOC 综合缓存不被 create_project -force 杀掉），
 # 只重综合变更模块；否则全量创建
@@ -71,21 +82,30 @@ set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 # 增量实现：以上一轮 routed.dcp 为引导（netlist 局部变化时省 ~50% impl 时间）。
 # 注意：先拷到安全位置再引用——reset_run synth_1 级联重置 impl_1 时会删除其自身产物
 # （含 routed.dcp 本体），直接引用会被 launch_runs 以"文件不存在"拒绝（已踩）。
+# 陈旧属性二次坑：上一轮 set 的 INCREMENTAL_CHECKPOINT 存进 .xpr，若其文件后来也被
+# 级联删除而本轮守卫未触发（file exists 为假），launch_runs 仍按陈旧属性拒绝（12:38 已踩）。
 set routed_dcp build/engine-vivado/engine_accel.runs/impl_1/engine_top_wrapper_routed.dcp
+set guidance build/engine-vivado/guidance_routed.dcp
 if {[file exists $routed_dcp]} {
-    file copy -force $routed_dcp build/engine-vivado/guidance_routed.dcp
-    set_property INCREMENTAL_CHECKPOINT build/engine-vivado/guidance_routed.dcp [get_runs impl_1]
+    file copy -force $routed_dcp $guidance
+}
+if {[file exists $guidance]} {
+    set_property INCREMENTAL_CHECKPOINT $guidance [get_runs impl_1]
+    puts "INCREMENTAL_GUIDANCE $guidance"
+} else {
+    # 引导不可用：必须清掉 run 上残留的陈旧属性，全量 impl
+    set_property INCREMENTAL_CHECKPOINT "" [get_runs impl_1]
+    puts "INCREMENTAL_GUIDANCE none (full impl)"
 }
 reset_run synth_1
 launch_runs synth_1 -jobs 4
 wait_on_run synth_1
-if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} { puts "SYNTH_FAIL"; exit 1 }
+if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} { puts "SYNTH_FAIL"; batch_exit 1 na }
 launch_runs impl_1 -to_step write_bitstream -jobs 4
 wait_on_run impl_1
-if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} { puts "IMPL_FAIL"; exit 1 }
+if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} { puts "IMPL_FAIL"; batch_exit 1 na }
 set wns [get_property STATS.WNS [get_runs impl_1]]
 puts "TIMING_WNS $wns"
-if {$wns < 0} { puts "TIMING_FAIL"; exit 1 }
+if {$wns < 0} { puts "TIMING_FAIL"; batch_exit 1 $wns }
 set bit [file normalize build/engine-vivado/engine_accel.runs/impl_1/engine_top_wrapper.bit]
-if {[file exists $bit]} { puts "BITSTREAM_OK $bit" } else { puts "BITSTREAM_FAIL"; exit 1 }
-exit
+if {[file exists $bit]} { puts "BITSTREAM_OK $bit"; batch_exit 0 $wns } else { puts "BITSTREAM_FAIL"; batch_exit 1 $wns }
