@@ -32,7 +32,8 @@ from onnx import shape_inference
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plq import act_domain, quantize_multiplier, silu_lut
 
-LANES = 48   # 64 的降密度版（第 11 轮）：DSP 94%/BRAM 88%/LUT 81% 三重高压不可布通
+LANES = 64   # 12-02 C2：第 11 轮降 48 的三重高压里，DSP 94% 有 ~96 个是 FSM 索引乘法（C1 已节食）；
+             # 模型：64 路 MAC 地板 310→199ms（−110），96 路只再省 3ms 却超 BRAM（163/140）
              # （四种布线指令均失败，AR #66314）；48 路后全部退到 ≤75%，算力地板 211ms 仍达标
 ARENA_BASE = 0x3F000000
 ARENA_SIZE = 0x1000000
@@ -372,7 +373,11 @@ def main():
             cin1 = (cin + 1) // 2
             # DDR 布局 k-major：一个 256 位字装 32 个 oc 的同一个 k。
             # 引擎载入时按字写 32 个不同 bank，地址只有乘加、没有运行时除法（除法会毁掉 II=1）。
-            W.append(wpad.T.reshape(-1))
+            # 12-02 F1：tile-major 布局 [t][k][pcw]——每 tile 的 K*wj 个字连续，引擎一次长突发装载
+            #（原 k-major [k][oc_tiles*pcw] 使每 tile 每次只读 2 字碎片，板测 NNLS 36 拍/字）。
+            # wstride 字段仍 = oc_tiles*pcw（本层权重总字节 = K*wstride 不变），消费者按 tile 块 t*K*pcw 取。
+            wt_tm = np.stack([wpad.T[:, t * pcw:(t + 1) * pcw] for t in range(oc_tiles)], 0)   # [t, K, pcw]
+            W.append(wt_tm.reshape(-1))
             woff.append(cursor_w)
             cursor_w += wpad.size
             pad_arr = lambda a, v: np.concatenate([np.asarray(a), np.full(pad_c - cout, v, dtype=np.asarray(a).dtype)])

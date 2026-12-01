@@ -89,10 +89,12 @@ void plfull_mock_conv(PlFull& pf, const PlConv& p) {    const PlTensor& TI = pf.
                             int x = (iy >= 0 && iy < TI.h && ix >= 0 && ix < TI.w)
                                   ? (int)(int8_t)irow[iy * TI.rs + ix]
                                   : (int)(int8_t)(uint8_t)p.z_in;  // 补边 = zp_in（引擎同款）
-                            // 权重 k-major 48-lane 分段：ki = ic*k*k + ky*k + kx，
-                            // 元素 (ki, oc) 在 w_off + (ki*oc_tiles + oc/48)*64 + (oc%48)
+                            // 12-02 F1 tile-major 布局（导出器 [t][k][pcw]，pcw=64）：元素 (ki, oc) 在
+                            // w_off + (oc/lanes)*K*pcw + ki*pcw + (oc%lanes)，lanes 来自 ops 头（现 64）
                             int ki = ic * p.k * p.k + ky * p.k + kx;
-                            acc += (long long)(int8_t)wp[(size_t)(ki * p.oc_tiles + oc / 48) * 64 + (oc % 48)] * x;
+                            const int pcw = 64;
+                            acc += (long long)(int8_t)wp[(size_t)(oc / pf.lanes) * (size_t)(p.cin * p.k * p.k) * pcw
+                                                       + (size_t)ki * pcw + (oc % pf.lanes)] * x;
                         }
                     }
                 }
