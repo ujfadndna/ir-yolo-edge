@@ -1,0 +1,50 @@
+name: Bug 报告 / Bug report
+description: 报告功能错误、对拍失败或板测异常 / Report a functional bug, verification failure or board anomaly
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。本项目的核心是"每个数字可复现"，请尽量附上日志与复现命令。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象 / What happened
+      description: 发生了什么？期望是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 命令、输入文件、期望输出
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: csim/csynth/vivado/板测日志的关键片段（ERR 行、UTIL_GATE、TIMING_WNS、ENGINE_BOARD_*）
+      render: text
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 出问题的阶段 / Stage
+      options:
+        - 量化导出 (scripts/)
+        - HLS csim/csynth (accel/)
+        - Vivado 实现 (deploy/pl/)
+        - 板端部署 / 板测 (deploy/zynq/, deploy/pl/)
+        - 上位机 (host/)
+        - 文档
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 环境 / Environment
+      description: 工具版本（Vivado/HLS 2020.2?）、板卡型号、Python 版本
+    validations:
+      required: true

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 提问 / Questions & Discussions
+    url: https://github.com/ujfadndna/ir-yolo-edge/discussions
+    about: 使用方法、复现环境、思路讨论请开 Discussion；Bug 和功能建议请用上面的模板。

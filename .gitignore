@@ -42,3 +42,10 @@ export/*.npz
 
 # agent 记忆库本机私有部分（.claude/rules/ 其余文件入库共享）
 .claude/rules/local/
+
+# 不随公开仓库分发的本机/非公开材料（历史已用 filter-branch 抹除，12-02 开源准备）
+.memory/
+opencode.json
+.mcp.json
+tight_setup_hold_pins.txt
+*.pdf

@@ -1,0 +1,38 @@
+name: 功能建议 / Feature request
+description: 提出新功能、性能/面积优化方向或移植需求 / Suggest a feature, an optimization or a port
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 动机 / Motivation
+      description: 解决什么问题？有没有实测数字支撑（周期模型、板测拆分、RQS 报告）？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 方案 / Proposed change
+      description: 改哪里（文件/模块）、预期收益（ms / LUT / BRAM / DSP）、风险
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 如何验证 / How to verify
+      description: 用哪条对拍链或板测门证明正确且有效
+  - type: dropdown
+    id: area
+    attributes:
+      label: 方向 / Area
+      options:
+        - 引擎 RTL / HLS (accel/)
+        - 胶水算子上 PL
+        - 帧级流水 / 板端驱动 (deploy/zynq/)
+        - 升频 / 时序
+        - 仪器与验证 (scripts/, deploy/pl/diag_impl.tcl)
+        - 文档 / 上位机
+        - 移植到其他板卡或模型
+    validations:
+      required: true

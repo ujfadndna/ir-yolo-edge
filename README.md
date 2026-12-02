@@ -1,5 +1,11 @@
 # ir-yolo-edge：跑在 FPGA 上的红外目标检测
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Vivado / Vitis HLS 2020.2](https://img.shields.io/badge/Vivado%20%2F%20HLS-2020.2-8A2BE2)](https://www.amd.com/en/products/software/adaptive-socs-and-fpga/vivado.html)
+[![Device](https://img.shields.io/badge/Device-Zynq--7020%20(xc7z020)-blue)](https://www.amd.com/en/products/adaptive-socs-and-fpga/soc/zynq-7000.html)
+[![Board](https://img.shields.io/badge/Board%20measured-204.6%20ms%20%2F%204.89%20FPS-green)](docs/full_pl_report.md)
+[![EN](https://img.shields.io/badge/README-English-blue)](README.en.md)
+
 > 夜间安防场景里，可见光摄像头在黑天看不清人，红外热成像可以。
 > 本项目把 YOLOv8n **整网塞进一块 Zynq-7020 FPGA 的逻辑电路里**，在红外画面上实时检测
 > 行人、汽车、摩托车、卡车、公交车和灯具——全程在边缘设备上完成，不依赖云端。
@@ -95,12 +101,28 @@ python host/app.py --host <板IP> --port 5000 --dir data/xxx
 
 | 目录 | 内容 |
 |---|---|
-| `accel/` | HLS 卷积引擎源码、testbench、构建脚本 |
-| `scripts/` | 量化导出、对拍向量生成、独立裁判校验脚本 |
-| `deploy/` | 位流构建、板级启动、部署脚本 |
-| `host/` | PC 上位机（TCP 协议 + Tkinter 界面） |
-| `docs/` | 完整研发报告、板级启动记录、指标与结果 |
+| `accel/` | HLS 卷积引擎：`conv_engine.cpp`（64 lane × KP 双乘网格、行缓冲、requant）、`pl_requant.h`、逐位对拍 testbench、HLS 运行脚本 |
+| `scripts/` | PTQ 量化导出（`pl_quant_export.py`）、逐位精确模拟器（`pl_int8_sim.py`）、独立裁判（`check_ort_conv.py`、`check_requant_exhaustive.py`）、周期模型（`EngineModel.py` / `EngineSweep.py`）、板测对拍（`check_pl_full.py`） |
+| `deploy/pl/` | Vivado 构建（`build_engine.tcl`，内置资源/时序门）、实现诊断（`diag_impl.tcl`）、板级启动与 PCAP 载入 |
+| `deploy/zynq/` | 板端应用：`ir_infer.cpp`（服务/实时模式）、`pl_full.cpp`（整网编排 + NEON 胶水 + DFL 尾部）、交叉编译说明 `BUILD.md` |
+| `host/` | PC 上位机：`live_view.py`（Tkinter 实时画面 + 警戒区）、`app.py`（批量叠框）、`protocol.py` |
+| `export/` | ONNX 导出脚本与 INT8 层表（权重/参数二进制不入库，可重建） |
+| `docs/` | 完整研发报告 `full_pl_report.md`、下一轮优化清单、板级启动记录、指标 JSON、演示 GIF |
+| `train/` | 训练配方（person-only 微调、蒸馏） |
+| `AGENTS.md` | 给编码代理的项目规则（工具链硬事实、对拍链、实现纪律） |
+
+## 参与贡献
+
+欢迎性能/面积优化、仪器、文档与移植类贡献。提交前请过一遍验证链（HLS 逐位对拍 → 独立裁判 → 板测门），详见 [CONTRIBUTING.md](CONTRIBUTING.md)；行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 ujfadndna。模型权重、ONNX 与量化参数二进制不随仓库分发，由 `scripts/pl_quant_export.py` 从训练产物重建；ncnn（BSD-3）与 AMD 工具链为外部依赖。
+
+## 引用
+
+如需引用，请使用仓库右侧 "Cite this repository" 生成的 BibTeX（`CITATION.cff`）。
 
 ---
 
-*状态：核心功能完成（RTL 2026-12 冻结），性能优化持续中。*
+*状态：核心功能完成（RTL 2026-12 冻结），性能优化持续中——目标 143 MHz 与胶水算子上 PL。*

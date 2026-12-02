@@ -1,0 +1,25 @@
+# CITATION.cff file for ir-yolo-edge
+# https://citation-file-format.github.io/
+cff-version: 1.2.0
+message: >-
+  If you use this work, please cite it as below.
+title: "ir-yolo-edge: YOLOv8n INT8 inference fully accelerated on a Zynq-7020 FPGA"
+type: software
+authors:
+  - name: "ujfadndna"
+repository-code: "https://github.com/ujfadndna/ir-yolo-edge"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-02"
+keywords:
+  - fpga
+  - hls
+  - zynq
+  - yolo
+  - int8
+  - edge-ai
+abstract: >-
+  An infrared pedestrian detector built on YOLOv8n (320x320, INT8) where all 65
+  convolution calls run in a hand-tuned Vitis HLS engine on the PL of a
+  Zynq-7020 (64-lane dual-MAC DSP48E1 grid), with bit-exact verification against
+  an independent ONNX Runtime judge and board-measured 204.6 ms / 4.89 FPS.
