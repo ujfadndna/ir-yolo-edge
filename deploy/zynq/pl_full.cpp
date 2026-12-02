@@ -431,6 +431,12 @@ void PlFull::glue(const uint8_t* op) {
         const uint8_t* ps = tp(s); uint8_t* po = tp(o);
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
         if (st == 1 && k == 2 * pd + 1 && k <= 5) {
+            // 12-02 板上逐算子仪器（PLFULL_OPTIME）：maxpool 9.4ms/个，占剩余胶水 54%。瓶颈是直接在非缓存 arena
+            // 上做 5 行跨步 vld1q（每次 16B ~71 拍，强序无法重叠）。先把整张输入平面拷进缓存内存（≤1 MB），
+            // NEON 在缓存上算，输出仍直写 arena——读值相同 → 写集与逐位结果不变。
+            static uint8_t stage[1 << 20];
+            const size_t sbytes = (size_t)c * S.h * S.rs;
+            if (sbytes <= sizeof(stage)) { memcpy(stage, ps, sbytes); ps = stage; }
             // 全向量化（含边界行/列）：每 chunk 16 个输出，(ky,kx) 平移向量用 vld1q×2 +
             // vextq 组装；窗口位置越界的 lane（标量版是 continue 跳过）按补边 -128 语义
             // vbslq 屏蔽成 -128 后再 vmaxq_s8——max 不变、逐位一致；中心元 (ky=kx=pd)
@@ -529,13 +535,21 @@ void PlFull::glue(const uint8_t* op) {
         const PlTensor& S = tens[s]; const PlTensor& O = tens[o];
         const uint8_t* ps = tp(s); uint8_t* po = tp(o);
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
+        // 12-02（同 maxpool 的缓存暂存）：源平面拷进缓存，NEON 在缓存上算进缓存输出缓冲，再按行只回拷 w 字节——
+        // 写集与原实现逐字节相同（行 padding 不写），读值相同 → 逐位一致。
+        static uint8_t sstage[1 << 17], ostage[1 << 19];   // 源 ≤128 KB（40×40×64），输出 ≤512 KB（80×80×64）
+        const size_t sbytes = (size_t)c * S.h * S.rs, obytes = (size_t)c * h * O.rs;
+        const uint8_t* ps2 = ps; uint8_t* po2 = po; bool staged = false;
+        if (sbytes <= sizeof(sstage) && obytes <= sizeof(ostage)) {
+            memcpy(sstage, ps, sbytes); ps2 = sstage; po2 = ostage; staged = true;
+        }
         for (int ch = 0; ch < c; ch++)
             for (int r = 0; r < h; r++) {
                 // 行复制 + 水平 ×2：vzip 将 src 连续 16/8 字节展开为 32/16 字节（偶奇成对
                 // 复制），与标量 out[q]=src[q>>1] 逐位一致；行尾不足向量宽度的走 scalar，
                 // 奇数宽度语义逐字保留（只读 src[0..(w-1)>>1]，与标量同范围）。
-                const uint8_t* sr = ps + (ch * S.h + (r >> 1)) * S.rs;
-                uint8_t* orow = po + (ch * h + r) * O.rs;
+                const uint8_t* sr = ps2 + (ch * S.h + (r >> 1)) * S.rs;
+                uint8_t* orow = po2 + (ch * h + r) * O.rs;
                 int q = 0;
                 for (; q + 32 <= w; q += 32) {
                     uint8x16_t s16v = vld1q_u8(sr + (q >> 1));
@@ -552,6 +566,11 @@ void PlFull::glue(const uint8_t* op) {
                 for (; q < w; q++)
                     orow[q] = sr[q >> 1];
             }
+        if (staged) {
+            for (int ch = 0; ch < c; ch++)
+                for (int r = 0; r < h; r++)
+                    memcpy(po + (ch * h + r) * O.rs, ostage + (ch * h + r) * O.rs, (size_t)w);
+        }
 #else
         for (int ch = 0; ch < c; ch++)
             for (int r = 0; r < h; r++)
@@ -725,6 +744,10 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
     fprintf(stderr, "MOCKOP -1 kind -1 crc %08x\n",
             plfull_crc32(arena + act_base, ARENA_SZ - act_base));
 #endif
+    // 仪器（12-02 M4 复盘）：PLFULL_OPTIME=1 → 逐算子打印胶水耗时 + 按 kind 汇总（add=1 concat=2 maxpool=3 resize=4），
+    // 用来回答"glue 52 ms 花在哪"（之前只有 glue 总计时，add 上 PL 的收益只能靠减法猜）。
+    static const bool optime = getenv("PLFULL_OPTIME") != nullptr;
+    double kind_ms[8] = {0};
     for (size_t i = 0; i < ops.size(); i++) {
         const uint8_t* op = ops[i].data();
         int kind = *(const int*)op;
@@ -737,6 +760,11 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
             glue(op);
             glue_ms += now_ms() - a;
         }
+        if (optime && kind != 0 && kind < 8) {
+            double d = now_ms() - a;
+            kind_ms[kind] += d;
+            printf("OP %zu kind %d %.2f ms\n", i, kind, d);
+        }
 #ifdef PLFULL_NATIVE_MOCK
         // 逐算子 CRC 对比模拟器，定位首个分叉算子（window = act 区 + 尾部补零到 arena 顶）
         fprintf(stderr, "MOCKOP %zu kind %d crc %08x\n", i, kind,
@@ -748,6 +776,10 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
             fprintf(stderr, "DUMPED_AFTER_OP %d\n", plfull_dump_after_op);
         }
 #endif
+    }
+    if (optime) {
+        printf("GLUE_BY_KIND add=%.2f concat=%.2f maxpool=%.2f resize=%.2f (total glue %.2f ms)\n",
+               kind_ms[1], kind_ms[2], kind_ms[3], kind_ms[4], glue_ms);
     }
     double b = now_ms();
     tail(out0);
