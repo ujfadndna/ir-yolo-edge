@@ -19,7 +19,9 @@
 #define PB_MAX 192
 #define RQ 4   // M3：8→4——8 份 requant 的 64 位乘法核吃 ~96 DSP（224+96 超 220），4 份排水 64/4+12=28 拍/像素（+8 拍 ≈ 0.8ms）
 #define CW_MAX 8192
-#define OW_MAX 80
+// R1（12-02）：out_buf 每 lane 每块最多 rows×nwo 个字，rows=min(rpb,hout)：最坏 wout=10 层 hout=10 行×RSo 32→4 字=40；
+// wout=20：9×4=36；wout=40：4×8=32；wout=80：2×12=24；3×3 层 rpb=1。原 80 按 rpb 上限（19 行）设，实际 hout 截住用不到。
+#define OW_MAX 48
 #define LB_BANKS 4
 #define LBW (IN_MAX / 32 / LB_BANKS)        // 每 bank 448 个 256 位字
 #define SLOT_W (CW_MAX / 32 / LB_BANKS)     // 3x3 环缓冲每 slot 每 bank 64 字
@@ -50,10 +52,19 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                  int has_silu, int zp_in, int zp_mid, int zp_out,
                  int w_off, int p_off,
                  int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo) {
-#pragma HLS INTERFACE m_axi port=in  offset=slave bundle=gmem0 depth=3328 num_read_outstanding=8 max_read_burst_length=64
-#pragma HLS INTERFACE m_axi port=acc_buf offset=slave bundle=gmem0 depth=1600 num_read_outstanding=8 max_read_burst_length=64
+// R2a（12-02）：曾在飞突发 8→4 省 BRAM，板测 conv +4% 后恢复 8（见下）；out 口（64 位宽）保持 4。
+// R2c（12-02）：mul32u 在 E 版被 HLS 复制成 9 份（~100 LUT/份，本意"单实例共享"）；ALLOCATION 限 1 份（UG1448 语法，
+// 放调用方作用域）。调用点全在每层一次的常量计算里、不在流水环内，不影响 II。
+#pragma HLS ALLOCATION function instances=mul32u limit=1
+// R2a 复盘（12-02 板测）：in/wp 在飞 8→4 后 conv 143→149 ms（+4%），疑似突发带宽下降；本版恢复 8（+4 RAMB36，83→87 格仍远低于
+// 80% 线），只保留 acc_buf 写通道收窄。若 conv 回到 143 即坐实归因。
+// R2c（12-02 面积审查项 4）：acc_buf 只在拆分层按 8 字突发读写，却与 in 共用 bundle 后按 outstanding×burst 开了 256 拍写缓冲 + 字节
+// 合并逻辑（gmem0 适配器 4.9K LUT 的主因）。写通道收窄为 2×8。HLS 214-215：同 bundle 的口适配器参数必须完全一致（读 8/64、写 2/8），
+// in 虽只读也要带相同写参数（不生效）。
+#pragma HLS INTERFACE m_axi port=in  offset=slave bundle=gmem0 depth=3328 num_read_outstanding=8 max_read_burst_length=64 num_write_outstanding=2 max_write_burst_length=8
+#pragma HLS INTERFACE m_axi port=acc_buf offset=slave bundle=gmem0 depth=1600 num_read_outstanding=8 max_read_burst_length=64 num_write_outstanding=2 max_write_burst_length=8
 #pragma HLS INTERFACE m_axi port=wp  offset=slave bundle=gmem1 depth=4608 num_read_outstanding=8 max_read_burst_length=64
-#pragma HLS INTERFACE m_axi port=out offset=slave bundle=gmem2 depth=13312 num_write_outstanding=8 max_write_burst_length=64
+#pragma HLS INTERFACE m_axi port=out offset=slave bundle=gmem2 depth=13312 num_write_outstanding=4 max_write_burst_length=64
 #pragma HLS INTERFACE s_axilite port=in    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=wp    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=out   bundle=ctrl
@@ -135,15 +146,17 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     ap_uint<32> w[LANES][K_MAX / KP];
 #pragma HLS ARRAY_PARTITION variable=w complete dim=1
 #pragma HLS BIND_STORAGE variable=w type=ram_2p impl=bram
-    int swp[8][8];      // Σ_k w'[oc][k]（只累有效 k）；[字内 lane 组 i&7][b]：b 展开为常量下标 → 写 mux 只有 8:1
-                        //（一维 swp[(i&7)*8+b] 让 HLS 建 64:1 mux 树，45.9ns 关键路径，12-02 实锤）
-    int ccorr[LANES];   // 16384·K − 128·swp[oc]
-#pragma HLS ARRAY_PARTITION variable=swp complete dim=0
-#pragma HLS ARRAY_PARTITION variable=ccorr complete
+    int ccorr[8][8];   // 16384·K − 128·Σ_k w'[oc][oc&7]（R2c 12-02：直接在装载环里维护）。二维 [i&7][b]：b 是常量下标，
+                        // 装载环写口只剩 8:1 mux；一维 ccorr[(i&7)*8+b] HLS 不把 b 当常量，建了 8 个 64:1 读写选择器（Multiplexer +8.9K 实锤）
+#pragma HLS ARRAY_PARTITION variable=ccorr complete dim=0
     ap_uint<256> lb[LB_BANKS][LBW];
 #pragma HLS ARRAY_PARTITION variable=lb complete dim=1
 #pragma HLS BIND_STORAGE variable=lb type=ram_2p impl=bram
-    ap_uint<64> out_buf[LANES][OW_MAX];
+    ap_uint<64> out_buf[RQ][LANES / RQ][OW_MAX];   // [分区 u][lane>>2][字]，lane = jb*4+u
+// R1（12-02 布线根因）：原 complete dim=1 → 64 个 64 位宽 RAM，每个必占一块 RAMB36（UG473 72 位模式）而深度只用
+// 40/512 → 64 格 BRAM（99.3% 的 46%），E@125 布线 4h+ 不收敛。改 4 个 RAM：每区 16 lane×48 字 = 768 深×64 位 = 2 块 RAMB36 → 共 8 格。
+// 分区号必须编译期固定：第一版用 cyclic factor=4 + 动态 j+u 索引，HLS 不认 j≡0 (mod 4)，给 4 个 RMW 各配 4:1 选择器，
+// Vivado 综合 LUT 41,207→42,682 被资源门拦下。显式 [RQ][LANES/RQ] 后排水环按 u 静态选区；回写按 oc&3 动态选（每拍 1 读）。
 #pragma HLS ARRAY_PARTITION variable=out_buf complete dim=1
 #pragma HLS BIND_STORAGE variable=out_buf type=ram_2p impl=bram
     ap_int<8> lut[256];
@@ -207,11 +220,14 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     const int kwwords = KG * (LANES / 8);              // 每 tile 权重 256 位字数（8 lane/字）
     for (int t = 0; t < oc_tiles; t++) {
         int oyRSi = 0, oyRSo = 0, oyS = 0, oySRSi = 0, oySnw = 0;   // oySnw = oy·stride·nw_row（3x3 驻留行基址）
+        // R2c（12-02 面积审查项 2A）：ccorr 直接维护——tile 开头置 16384·K，装载每拍减 128·s。原先 swp[h][b] 累加后
+        // 在 tile 末尾用 64 路全展开的 32 位减法器算 ccorr = 16384·K − (swp<<7)，每 tile 只算一次却占 ~1.5K LUT。
+        // 写口仍是 8:1 mux（b 常量、i&7 动态），与原 swp 相同；数值路径 16384K − Σ(128·s) 逐位同。
         for (int h = 0; h < 8; h++) {
 #pragma HLS UNROLL
             for (int b = 0; b < 8; b++) {
 #pragma HLS UNROLL
-                swp[h][b] = 0;
+                ccorr[h][b] = 16384 * K;
             }
         }
         // 权重装载（M3）：每 256 位字 = 8 个 lane 的 32 位 k 组字；连续读 → 长突发；每拍写 8 个不同 bank。
@@ -234,17 +250,10 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     if (act) s += (int)wb;
                 }
                 w[(i & 7) * 8 + b][kg] = wu;
-                swp[i & 7][b] += s;
+                ccorr[i & 7][b] -= (s << 7);              // R2c：直接从 16384·K 里扣，不再经 swp（b 常量 → 8:1 写 mux）
             }
         }
         kwbase += kwwords;
-        for (int h = 0; h < 8; h++) {
-#pragma HLS UNROLL
-            for (int b = 0; b < 8; b++) {
-#pragma HLS UNROLL
-                ccorr[h * 8 + b] = 16384 * K - (swp[h][b] << 7);
-            }
-        }
         const int pad_c = oc_tiles * LANES;
         for (int j = 0; j < LANES / 8; j++) {
 #pragma HLS PIPELINE II=1
@@ -406,21 +415,22 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                         ap_uint<256> pw;
                         for (int u = 0; u < 8; u++) {
 #pragma HLS UNROLL
-                            pw.range(u * 32 + 31, u * 32) = (ap_int<32>)(acc[g * 8 + u] + ccorr[g * 8 + u] - xcorr);
+                            pw.range(u * 32 + 31, u * 32) = (ap_int<32>)(acc[g * 8 + u] + ccorr[g][u] - xcorr);
                         }
                         acc_buf[(tP + gp) * (LANES / 8) + g] = pw;
                     }
                 } else {
-                for (int j = 0; j < LANES; j += RQ) {
+                for (int jb = 0; jb < LANES / RQ; jb++) {
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=out_buf inter false
                     for (int u = 0; u < RQ; u++) {
 #pragma HLS UNROLL
-                        ap_int<8> c = pl_requant(acc[j + u] + ccorr[j + u] - xcorr, breg[j + u], pq[j + u], psh[j + u], zp_mid);
+                        const int jl = jb * RQ + u;            // lane 编号；分区 u 编译期固定
+                        ap_int<8> c = pl_requant(acc[jl] + ccorr[jl >> 3][jl & 7] - xcorr, breg[jl], pq[jl], psh[jl], zp_mid);
                         ap_int<8> v = has_silu ? lut[(int)c + 128] : c;
-                        ap_uint<64> cur = out_buf[j + u][wi];
+                        ap_uint<64> cur = out_buf[u][jb][wi];
                         cur.range(by + 7, by) = (ap_uint<8>)v;
-                        out_buf[j + u][wi] = cur;
+                        out_buf[u][jb][wi] = cur;
                     }
                 }
                 }
@@ -444,7 +454,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     for (int i = 0; i < nwo; i++) {
 #pragma HLS PIPELINE II=1
                         int p0 = rw + i * 8;
-                        ap_uint<64> ow = out_buf[oc][rWRB + i];
+                        ap_uint<64> ow = out_buf[oc & (RQ - 1)][oc >> 2][rWRB + i];   // 分区 = lane&3，区内序号 = lane>>2
                         for (int b = 0; b < 8; b++) {
 #pragma HLS UNROLL
                             int col = i * 8 + b;
