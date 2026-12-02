@@ -46,13 +46,13 @@ unsigned int plfull_crc32(const unsigned char* p, size_t n) {
     return c ^ 0xFFFFFFFFu;
 }
 
-// 权重/参数块布局（accel/conv_engine.cpp L126-143/L146-159 ↔ scripts/pl_int8_sim.py L83-87，
-// 引擎↔模拟器等价已由 65 层 csim + 板上逐位对拍实证；pl_quant_export.py 打包、gen_board_blob.py 落盘）：
-//   权重 k-major 分段：每 tile 段宽 64B（48 lane + 16B 零填充到字边界），元素 (ki, c) 的字节地址 =
-//                w_off + (ki*oc_tiles + c/48)*64 + (c%48)，ki = ic*k*k + ky*k + kx（c 全局 0..cout-1）。
-//                不是旧的平铺 [K][round64(cout)]：反例 cout=128 时 oc_tiles=3，行宽 192B ≠ round64(128)=128B。
-//   参数块每记录连续（pad_c = oc_tiles*48）：bias int32[pad_c] 在 pb+0、q31 int32[pad_c] 在 pb+4*pad_c、
+// 权重/参数块布局（accel/conv_engine.cpp ↔ scripts/pl_int8_sim.py _conv ↔ scripts/pl_quant_export.py）：
+//   权重 12-02 M3 k 组布局：tile 块 [KG][LANES][4]，元素 (ki, oc) 字节地址 =
+//                w_off + (oc/lanes)*wstride + kg(ki)*lanes*4 + (oc%lanes)*4 + j(ki)，wstride = KG*lanes*4；
+//                k=1：kg=ki>>2、j=ki&3；k=3：ic=ki/9、tap=ki%9，kg=ic*3+tap/3、j=tap%3（j=3 为无效槽）。
+//   参数块每记录连续（pad_c = oc_tiles*lanes）：bias int32[pad_c] 在 pb+0、q31 int32[pad_c] 在 pb+4*pad_c、
 //                shift int32[pad_c] 在 pb+8*pad_c、lut int8[256] 在 pb+12*pad_c（索引 bias/q31/shift[oc]、lut[c+128]）。
+//   lanes 必须取表里的 pf.lanes（64）：曾硬编码 48 → 参数块步距错位、原生回归 mAP 0（板端不经 mock，故未暴露）。
 // mock 部分和与引擎 256b 字打包不同（int32[(oc*hout+oy)*wout+ox]），mode1/mode2 两侧同为 mock，自洽即可。
 void plfull_mock_conv(PlFull& pf, const PlConv& p) {    const PlTensor& TI = pf.tens[p.in_tid];
     const PlTensor& TO = pf.tens[p.out_tid];
@@ -67,7 +67,7 @@ void plfull_mock_conv(PlFull& pf, const PlConv& p) {    const PlTensor& TI = pf.
     uint8_t* out = pf.arena + pf.act_base + TO.addr;
     const uint8_t* wp = pf.arena + p.w_off;
     const uint8_t* pb = pf.arena + pf.param_blob_off + p.param_off;
-    const int LANES = 48;
+    const int LANES = pf.lanes;
     const int pad_c = p.oc_tiles * LANES;
     const int* bias = (const int*)(pb);
     const int* q31 = (const int*)(pb + 4 * pad_c);
@@ -89,12 +89,16 @@ void plfull_mock_conv(PlFull& pf, const PlConv& p) {    const PlTensor& TI = pf.
                             int x = (iy >= 0 && iy < TI.h && ix >= 0 && ix < TI.w)
                                   ? (int)(int8_t)irow[iy * TI.rs + ix]
                                   : (int)(int8_t)(uint8_t)p.z_in;  // 补边 = zp_in（引擎同款）
-                            // 12-02 F1 tile-major 布局（导出器 [t][k][pcw]，pcw=64）：元素 (ki, oc) 在
-                            // w_off + (oc/lanes)*K*pcw + ki*pcw + (oc%lanes)，lanes 来自 ops 头（现 64）
+                            // 12-02 M3 k 组布局：tile 块 [KG][LANES][4]，元素 (ki, oc) 在
+                            // w_off + (oc/lanes)*wstride + kg(ki)*LANES*4 + (oc%lanes)*4 + j(ki)
                             int ki = ic * p.k * p.k + ky * p.k + kx;
-                            const int pcw = 64;
-                            acc += (long long)(int8_t)wp[(size_t)(oc / pf.lanes) * (size_t)(p.cin * p.k * p.k) * pcw
-                                                       + (size_t)ki * pcw + (oc % pf.lanes)] * x;
+                            int kg, jj;
+                            if (p.k == 1) { kg = ki >> 2; jj = ki & 3; }
+                            else { int kk_i = ki / 9, tap = ki % 9; kg = kk_i * 3 + tap / 3; jj = tap % 3; }
+                            const int KG = (p.k == 1) ? ((p.cin + 3) / 4) : (p.cin * 3);
+                            const size_t wstride = (size_t)KG * pf.lanes * 4;
+                            acc += (long long)(int8_t)wp[(size_t)(oc / pf.lanes) * wstride + (size_t)kg * pf.lanes * 4
+                                                       + (size_t)(oc % pf.lanes) * 4 + jj] * x;
                         }
                     }
                 }

@@ -54,6 +54,7 @@ private:
     uint8_t* tp(int tid) { return arena + act_base + tens[tid].addr; }
     void conv(const PlConv& p);
     void glue(const uint8_t* op);
+    void pl_add_engine(const PlTensor& A, const PlTensor& B, const PlTensor& O, int za, int zb, int zo, int ma, int mb, int ls);
     void tail(float* out0);
 
     // 原生（x86 PC）测试注入点：test_pl_full_native.cpp 定义，板端构建从不引用。

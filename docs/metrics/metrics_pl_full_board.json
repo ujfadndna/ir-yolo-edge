@@ -2,7 +2,7 @@
   "cases": 10,
   "missing": 0,
   "bit_exact": 0,
-  "out0_max_abs_diff": 0.00015259,
+  "out0_max_abs_diff": 0.00032806,
   "board_mAP50": 0.3312,
   "sim_mAP50": 0.3312,
   "gate_bit_exact_or_lt_1e3": "PASS"

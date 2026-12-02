@@ -52,6 +52,20 @@ template <class T> static T rd(const uint8_t*& p) {
     T v; memcpy(&v, p, sizeof(T)); p += sizeof(T); return v;
 }
 
+// C6（12-02）：v/so 的逐 lane VDIV.F32（A9 非流水，实测 21 周期/lane）是胶水的算力瓶颈——板测
+// cache 模式证明胶水与访存无关（glue 210.0ms 在 uio/wc/cache 三种映射下纹丝不动）。
+// 用 Dekker 拆分倒数替代除法：inv = 1/(double)so 拆成 hi+lo 两个 float，v/so ≈ v*hi + v*lo
+//（2 VMUL + 1 VMLA，相对误差 ~2^-46）——比 float32 正确舍入的商更接近模拟器的 float64，
+// rint 结果在 2^-46 相对误差内不可能翻转，故无 ±1 码漂移（原 L60 禁止的是单精度倒数乘）。
+// 标量件不依赖 NEON，放在公共区：x86 mock 的 scalar #else 分支同样走 Dekker 倒数
+//（原先定义在 NEON 块内 → 原生回归编不过；板端不定义 PLFULL_NATIVE_MOCK 故板上从未暴露）。
+struct PlfInv { float hi, lo; };
+static inline PlfInv plf_inv(float so) {
+    double inv = 1.0 / (double)so;              // VFP 双精度除法，每算子一次
+    PlfInv r; r.hi = (float)inv; r.lo = (float)(inv - (double)r.hi); return r;
+}
+static inline float plf_div1(float v, PlfInv inv) { return v * inv.hi + v * inv.lo; }
+
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
 // ===== 板端 NEON 路径（x86 mock 不编译此块；各算子 scalar 分支逐字保留在 #else）=====
 // ARMv7（Cortex-A9）NEON 无 VRINTN（ARMv8 起才有）、无向量 FDIV、无向量 VCVTR：
@@ -94,20 +108,30 @@ static inline float32x4x2_t plf_u8_f32(uint8x8_t u) {
     return r;
 }
 
-// C6（12-02）：v/so 的逐 lane VDIV.F32（A9 非流水，实测 21 周期/lane）是胶水的算力瓶颈——板测
-// cache 模式证明胶水与访存无关（glue 210.0ms 在 uio/wc/cache 三种映射下纹丝不动）。
-// 用 Dekker 拆分倒数替代除法：inv = 1/(double)so 拆成 hi+lo 两个 float，v/so ≈ v*hi + v*lo
-//（2 VMUL + 1 VMLA，相对误差 ~2^-46）——比 float32 正确舍入的商更接近模拟器的 float64，
-// rint 结果在 2^-46 相对误差内不可能翻转，故无 ±1 码漂移（原 L60 禁止的是单精度倒数乘）。
-struct PlfInv { float hi, lo; };
-static inline PlfInv plf_inv(float so) {
-    double inv = 1.0 / (double)so;              // VFP 双精度除法，每算子一次
-    PlfInv r; r.hi = (float)inv; r.lo = (float)(inv - (double)r.hi); return r;
-}
+// Dekker 倒数的向量版（标量件 PlfInv/plf_inv/plf_div1 在文件顶部公共区）
 static inline float32x4_t plf_div(float32x4_t v, PlfInv inv) {
     return vmlaq_f32(vmulq_f32(v, vdupq_n_f32(inv.hi)), v, vdupq_n_f32(inv.lo));
 }
-static inline float plf_div1(float v, PlfInv inv) { return v * inv.hi + v * inv.lo; }
+
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+// M1：NEON 向量 exp。exp(x) = 2^(x·log2e) = 2^n · 2^r，n = round(x·log2e)（vcvtq_s32_f32 半偶），
+// r = x·log2e − n ∈ [−0.5,0.5]；2^r 用 6 阶泰勒（ln2^k/k!，相对误差 ~1e-7）；2^n 用阶码位构造，
+// n ≤ −127 时阶码 ≤ 0 → 结果 0（下溢）。用于 DFL softmax（非逐位门，out0 门 1e-3）。
+static inline float32x4_t plf_exp_q(float32x4_t x) {
+    const float32x4_t LOG2E = vdupq_n_f32(1.4426950408889634f), ONE = vdupq_n_f32(1.f);
+    float32x4_t t = vmulq_f32(x, LOG2E);
+    int32x4_t n = vcvtq_s32_f32(t);
+    float32x4_t r = vmlsq_f32(t, vcvtq_f32_s32(n), ONE);
+    const float32x4_t c1 = vdupq_n_f32(0.6931471805599453094f), c2 = vdupq_n_f32(0.2402265069591007111f);
+    const float32x4_t c3 = vdupq_n_f32(0.0555041086648215795f), c4 = vdupq_n_f32(0.0096181291076284767f);
+    const float32x4_t c5 = vdupq_n_f32(0.0013333558146428443f), c6 = vdupq_n_f32(0.0001540353039338161f);
+    float32x4_t p = c6;                       // Horner 自最高阶：p = c6; p = c_{k-1} + r·p; … ; p = 1 + r·p
+    p = vmlaq_f32(c5, r, p); p = vmlaq_f32(c4, r, p); p = vmlaq_f32(c3, r, p);
+    p = vmlaq_f32(c2, r, p); p = vmlaq_f32(c1, r, p); p = vmlaq_f32(ONE, r, p);
+    int32x4_t e = vshlq_n_s32(vmaxq_s32(vaddq_s32(n, vdupq_n_s32(127)), vdupq_n_s32(0)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+#endif
 
 // code = (int)rintf(v / so) + zo → clamp[-128,127] → (uint8_t) 截断：
 // (uint8_t)code 的字节 = code 的低 8 位位型（负数 wrap 到 [128,255]，非负不变），
@@ -276,6 +300,35 @@ void PlFull::conv(const PlConv& p) {
     conv_calls++;
 }
 
+// M4c：add 上 PL（引擎 mode=1）。a 走 gmem0（in 基址）、b 走 gmem1（wp 基址）、out 走 gmem2。
+// 寄存器映射（HLS 按声明序 8 字节一对）：mode 0xc8、nwords 0xd0、za 0xd8、zb 0xe0、Ma 0xe8、Mb 0xf0、ls 0xf8、zo 0x100。
+void PlFull::pl_add_engine(const PlTensor& A, const PlTensor& B, const PlTensor& O,
+                           int za, int zb, int zo, int ma, int mb, int ls) {
+#ifdef PLFULL_NATIVE_MOCK
+    (void)A; (void)B; (void)O; (void)za; (void)zb; (void)zo; (void)ma; (void)mb; (void)ls;
+    fprintf(stderr, "pl_add_engine: native mock has no PL\n"); return;
+#else
+    const uint32_t a_a = ARENA_PA + act_base + A.addr, b_a = ARENA_PA + act_base + B.addr, o_a = ARENA_PA + act_base + O.addr;
+    const int nwords = (int)((size_t)O.c * O.h * O.rs / 32);
+    ctrl[0x10 / 4] = a_a; ctrl[0x14 / 4] = 0;     // in 基址 = a
+    ctrl[0x1c / 4] = b_a; ctrl[0x20 / 4] = 0;     // wp 基址 = b
+    ctrl[0x28 / 4] = o_a; ctrl[0x2c / 4] = 0;     // out 基址
+    ctrl[0xc8 / 4] = 1;                            // mode = add
+    ctrl[0xd0 / 4] = (uint32_t)nwords;
+    ctrl[0xd8 / 4] = (uint32_t)za; ctrl[0xe0 / 4] = (uint32_t)zb;
+    ctrl[0xe8 / 4] = (uint32_t)ma; ctrl[0xf0 / 4] = (uint32_t)mb; ctrl[0xf8 / 4] = (uint32_t)ls;
+    ctrl[0x100 / 4] = (uint32_t)zo;
+    if (s_arena_cache) {   // a/b 由 PL/ARM 写入后在 DDR（非缓存路径无需维护）；cache 模式下 clean a/b、invalidate out
+        const uint8_t* pa = arena + act_base + A.addr; PLF_CM(pa, (size_t)A.c * A.pstride);
+        const uint8_t* pb = arena + act_base + B.addr; PLF_CM(pb, (size_t)B.c * B.pstride);
+    }
+    ctrl[0] = 1;
+    while (!(ctrl[0] & 2)) {}
+    ctrl[0xc8 / 4] = 0;                            // 回 conv 模式
+    if (s_arena_cache) { const uint8_t* po = arena + act_base + O.addr; PLF_CM(po, (size_t)O.c * O.pstride); }
+#endif
+}
+
 void PlFull::glue(const uint8_t* op) {
     const uint8_t* p = op;
     int kind = rd<int>(p);
@@ -284,7 +337,12 @@ void PlFull::glue(const uint8_t* op) {
         float sa = rd<float>(p); int za = (int)rd<float>(p);
         float sb = rd<float>(p); int zb = (int)rd<float>(p);
         float so = rd<float>(p); int zo = (int)rd<float>(p);
+        const int eng = rd<int>(p), ma = rd<int>(p), mb = rd<int>(p), ls = rd<int>(p);   // M4c
         const PlTensor& A = tens[a]; const PlTensor& B = tens[b]; const PlTensor& O = tens[o];
+#ifndef PLFULL_NATIVE_MOCK
+        // x86 mock 没有 PL：engine=1 的 add 必须落回下面的软件加法，否则原生回归里 6 次加法被静默跳过
+        if (eng) { pl_add_engine(A, B, O, (int)A.zp, (int)B.zp, zo, ma, mb, ls); return; }
+#endif
         const PlfInv inv = plf_inv(so);
         const uint8_t* pa = tp(a); const uint8_t* pb = tp(b); uint8_t* po = tp(o);
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
@@ -507,16 +565,70 @@ void PlFull::tail(float* out0) {
     // 6 个检测头 → 2100 锚点（P3 1600 + P4 400 + P5 100），DFL(16 bin) + dist2bbox + sigmoid
     const int strides[3] = {8, 16, 32};
     int anchor = 0;
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+    // M1：头张量先拷进缓存内存（arena 非缓存 strided 字节读 ~70 拍/次 × 13.4 万次/bin-loop ≈ 14 ms 的主体），
+    // 6 个头共 ~210 KB，一次 16B NEON 拷贝 ≈ 1 ms；之后 DFL 全在 L1/L2 命中。
+    static std::vector<uint8_t> head_copy;
+    size_t need = 0;
+    for (int i = 0; i < 6; i++) { const PlTensor& T = tens[heads[i]]; need += (size_t)T.c * T.h * T.rs; }
+    if (head_copy.size() < need) head_copy.resize(need);
+    size_t off = 0; const uint8_t* hc[6];
+    for (int i = 0; i < 6; i++) {
+        const PlTensor& T = tens[heads[i]]; size_t n = (size_t)T.c * T.h * T.rs;
+        const uint8_t* src = tp(heads[i]); uint8_t* dst = head_copy.data() + off; hc[i] = dst;
+        size_t k = 0;
+        for (; k + 16 <= n; k += 16) vst1q_u8(dst + k, vld1q_u8(src + k));
+        for (; k < n; k++) dst[k] = src[k];
+        off += n;
+    }
+    // hc 按头序号 0..5 索引（heads[] 里是张量 ID，不能混用——12-02 踩过：越界读到栈外，板端 segfault）
+    const uint8_t* pb6[6] = {hc[0], hc[1], hc[2], hc[3], hc[4], hc[5]};
+#else
+    const uint8_t* pb6[6];
+    for (int i = 0; i < 6; i++) pb6[i] = tp(heads[i]);
+#endif
     for (int s = 0; s < 3; s++) {
         const PlTensor& B = tens[heads[s * 2]];
         const PlTensor& C = tens[heads[s * 2 + 1]];
-        const uint8_t* pb = tp(heads[s * 2]);
-        const uint8_t* pc = tp(heads[s * 2 + 1]);
+        const uint8_t* pb = pb6[s * 2];
+        const uint8_t* pc = pb6[s * 2 + 1];
         int h = B.h, w = B.w;
         for (int r = 0; r < h; r++)
             for (int q = 0; q < w; q++) {
                 int cell = r * w + q;
                 float dist[4];
+#if defined(__ARM_NEON__) || defined(__ARM_NEON)
+                // M1（12-02）：DFL 16 bin 向量化。原标量版每 bin 16 次 expf（A9 软浮点 ~100 拍），一帧 40 万次
+                // ≈ tail 39 ms 的主体。NEON exp = 2^x 位技巧（n=round(x·log2e)，r=x·log2e−n）+
+                // 2^r 的 6 阶泰勒（r∈[−0.5,0.5]，相对误差 ~1e-7）→ out0 门（1e-3）不受扰。
+                const int32x4_t vzi = vdupq_n_s32(B.zp); const float32x4_t vs = vdupq_n_f32(B.scale);
+                const float32x4_t idx4 = {0.f, 1.f, 2.f, 3.f};
+                for (int d = 0; d < 4; d++) {
+                    int8_t tmp[16];
+                    for (int j = 0; j < 16; j++) tmp[j] = (int8_t)pb[((d * 16 + j) * h + r) * B.rs + q];
+                    int8x16_t v = vld1q_s8(tmp);
+                    int16x8_t w0 = vmovl_s8(vget_low_s8(v)), w1 = vmovl_s8(vget_high_s8(v));
+                    float32x4_t f[4];
+                    f[0] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(w0)), vzi)), vs);
+                    f[1] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(w0)), vzi)), vs);
+                    f[2] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(w1)), vzi)), vs);
+                    f[3] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_high_s16(w1)), vzi)), vs);
+                    float32x4_t m = vmaxq_f32(vmaxq_f32(f[0], f[1]), vmaxq_f32(f[2], f[3]));
+                    float32x2_t m2 = vpmax_f32(vget_low_f32(m), vget_high_f32(m));
+                    m2 = vpmax_f32(m2, m2);
+                    const float32x4_t mx = vdupq_n_f32(vget_lane_f32(m2, 0));
+                    float32x4_t acc = vdupq_n_f32(0.f), sum = vdupq_n_f32(0.f);
+                    for (int i = 0; i < 4; i++) {
+                        float32x4_t e = plf_exp_q(vsubq_f32(f[i], mx));
+                        sum = vaddq_f32(sum, e);
+                        acc = vmlaq_f32(acc, e, vaddq_f32(vdupq_n_f32((float)(i * 4)), idx4));   // j = i*4+0..3
+                    }
+                    sum = vaddq_f32(sum, vrev64q_f32(sum)); acc = vaddq_f32(acc, vrev64q_f32(acc));
+                    float32x2_t s2 = vadd_f32(vget_low_f32(sum), vget_high_f32(sum));
+                    float32x2_t a2 = vadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+                    dist[d] = vget_lane_f32(a2, 0) / vget_lane_f32(s2, 0);
+                }
+#else
                 for (int d = 0; d < 4; d++) {
                     float lg[16], mx = -1e30f;
                     for (int j = 0; j < 16; j++) {
@@ -529,6 +641,7 @@ void PlFull::tail(float* out0) {
                     for (int j = 0; j < 16; j++) acc += lg[j] / sum * (float)j;
                     dist[d] = acc;
                 }
+#endif
                 float ax = (float)q + 0.5f, ay = (float)r + 0.5f;
                 float x1 = ax - dist[0], y1 = ay - dist[1];
                 float x2 = ax + dist[2], y2 = ay + dist[3];
