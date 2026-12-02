@@ -18,6 +18,17 @@ proc batch_exit {code wns} {
 }
 set root D:/Yolo_Red
 cd $root
+# M2b（12-02）：时钟与 impl 策略可由环境变量覆盖（FCLK_MHZ=100/111/143，IMPL_STRATEGY=Congestion_SpreadLogic_high/Performance_ExplorePostRoutePhysOpt…）
+set fclk_mhz [expr {[info exists ::env(FCLK_MHZ)] ? $env(FCLK_MHZ) : 100}]
+set impl_strategy [expr {[info exists ::env(IMPL_STRATEGY)] ? $env(IMPL_STRATEGY) : "Congestion_SpreadLogic_high"}]
+puts "BUILD_KNOBS FCLK=${fclk_mhz}MHz IMPL_STRATEGY=$impl_strategy"
+# 12-02 布线耗时根因之一（AMD AR 71571 / AR 990620 / UG911）：Windows 上 place_design 与 route_design
+# 默认多线程只开 2 核（"MT four cores in Linux or two cores in Windows"），E@125 日志实锤
+# "Multithreading enabled ... maximum of 2 CPUs"、cpu/elapsed=1.7×，而本机 16 核。
+# 必须在 launch_runs 之前设（run 脚本继承父会话参数）；验证门：impl runme.log 出现 "maximum of 8 CPUs"。
+set max_threads [expr {[info exists ::env(MAX_THREADS)] ? $env(MAX_THREADS) : 8}]
+set_param general.maxThreads $max_threads
+puts "BUILD_KNOBS general.maxThreads=$max_threads"
 set rtl $root/build/hls_engine/hls_engine_prj/sol1/syn/verilog
 if {![file exists $rtl/conv_engine.v]} { puts "RTL_MISSING: 先跑 vitis_hls -f accel/run_engine.tcl"; batch_exit 1 na }
 file mkdir build/engine-vivado
@@ -47,6 +58,14 @@ if {[file exists $proj]} {
     #     加 -quiet 则既刷新又不中止。-quiet 也会吞掉真实失败，故以 report_ip_status 的 eng0 行 Up-to-date 作判定，
     #     失败立即退场，不等 30 分钟综合才报 8-7136。
     open_bd_design [get_files engine_top.bd]
+    # M2b：已有工程重入时 PS7 的 FCLK 配置也要按 FCLK_MHZ 更新（fresh-create 分支之外的唯一入口），
+    # 变了就重置 ps7 的 OOC 综合（否则缓存的是旧时钟的 PS7）。
+    set cur_fclk [get_property -quiet CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ [get_bd_cells ps7]]
+    if {$cur_fclk ne $fclk_mhz} {
+        set_property -dict [list CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ $fclk_mhz] [get_bd_cells ps7]
+        if {[llength [get_runs -quiet engine_top_ps7_0_synth_1]] > 0} { reset_run engine_top_ps7_0_synth_1 }
+        puts "PS7_FCLK_UPDATED $cur_fclk -> $fclk_mhz MHz (PS7 OOC reset)"
+    }
     set umr_msg ""
     catch {update_module_reference -quiet [get_ips engine_top_eng0_0]} umr_msg
     set st [report_ip_status -return_string -quiet]
@@ -56,6 +75,14 @@ if {[file exists $proj]} {
         puts "MODULE_REF_STALE: $eng0_row ($umr_msg)"; batch_exit 1 na
     }
     puts "MODULE_REF_UP_TO_DATE"
+    # M2b：eng0 模块引用的 AXI 接口自带 FREQ_HZ（HLS 建口时写死 100 MHz；必须在 update_module_reference 之后设，刷新会把接口参数重推断回 100 MHz——12-02 实锤），PS7 改频后必须同步到 PS7 实际频率，
+    # 否则 validate 报 BD 41-237 FREQ_HZ mismatch（auto_ds 111111115 vs eng0 100000000）。
+    set fclk_hz [get_property CONFIG.FREQ_HZ [get_bd_pins /ps7/FCLK_CLK0]]
+    foreach ifc {m_axi_gmem0 m_axi_gmem1 m_axi_gmem2 s_axi_ctrl} {
+        set_property CONFIG.FREQ_HZ $fclk_hz [get_bd_intf_pins /eng0/$ifc]
+    }
+    save_bd_design
+    puts "ENG0_FREQ_HZ_SYNCED $fclk_hz"
     generate_target all [get_files engine_top.bd]
     save_bd_design
     if {[llength [get_runs -quiet engine_top_eng0_0_synth_1]] > 0} {
@@ -72,7 +99,7 @@ set_property -dict [list \
     CONFIG.PCW_USE_S_AXI_HP1 {1} \
     CONFIG.PCW_USE_S_AXI_HP2 {1} \
     CONFIG.PCW_EN_CLK0_PORT {1} \
-    CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ {100} \
+    CONFIG.PCW_FPGA0_PERIPHERAL_FREQMHZ $fclk_mhz \
     CONFIG.PCW_UIPARAM_DDR_PARTNO {MT41K256M16 RE-125} \
 ] [get_bd_cells ps7]
 add_files -norecurse [glob $rtl/*.v]
@@ -116,7 +143,7 @@ export_ip_user_files -of_objects [get_files engine_top.bd] -no_script -sync -for
 # 触发布线拥塞（第 9 轮 route 后 WNS -1.253，ab_reg CARRY4 链被拉长）。
 # Flow_AlternateRoutability = 拥塞优化综合（含 -no_lc）；Congestion_SpreadLogic_high = AltSpreadLogic 布局散开
 set_property STRATEGY Flow_AlternateRoutability [get_runs synth_1]
-set_property STRATEGY Congestion_SpreadLogic_high [get_runs impl_1]
+set_property STRATEGY $impl_strategy [get_runs impl_1]
 set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 # 增量实现：以上一轮 routed.dcp 为引导（netlist 局部变化时省 ~50% impl 时间）。
 # 注意：先拷到安全位置再引用——reset_run synth_1 级联重置 impl_1 时会删除其自身产物

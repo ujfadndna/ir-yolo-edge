@@ -17,7 +17,7 @@ else
     CC="$CC_NIX"; CXX="$CXX_NIX"; PYBIN=$(command -v python3 || command -v python)
 fi
 BIT=build/engine-vivado/engine_accel.runs/impl_1/engine_top_wrapper.bit
-LOAD=1; FULL=1
+LOAD=1; FULL=1; FCLK_DIV=${FCLK_DIV:-10}   # M2b：FCLK0 = IO_PLL 1000MHz / DIVISOR0（10=100MHz, 9=111MHz, 7=143MHz）
 for a in "$@"; do case "$a" in --no-load) LOAD=0 ;; --skip-full) FULL=0 ;; esac; done
 B="bash $PWD/deploy/bssh.sh"
 F="-O2 -march=armv7-a -mfpu=neon -mfloat-abi=hard"
@@ -35,7 +35,7 @@ rm -rf "$ST"; mkdir -p "$ST/root/conv" "$ST/lib/firmware"
 cp build/engine_driver build/test_pl_full build/pl_blob.bin build/pl_ops.bin "$ST/root/conv/"
 cp build/engine_vectors.bin "$ST/root/conv/"
 [ "$FULL" = 1 ] && cp -r build/plfull_case "$ST/root/conv/"
-sed 's/conv\.bin/engine.bin/g' deploy/pl/conv_bringup.sh > "$ST/root/conv/engine_bringup.sh"
+sed "s/conv\.bin/engine.bin/g; s/\${FCLK_DIV:-10}/\${FCLK_DIV:-$FCLK_DIV}/" deploy/pl/conv_bringup.sh > "$ST/root/conv/engine_bringup.sh"
 [ "$LOAD" = 1 ] && cp build/engine.bin "$ST/lib/firmware/"
 tar -C "$ST" -cf - root lib | $B "cd / && tar -xf - && chmod +x /root/conv/engine_driver /root/conv/test_pl_full"
 

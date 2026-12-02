@@ -7,7 +7,7 @@ echo "== FCLK0 100MHz =="
 G=$($DM 0xF8000178 32); $DM 0xF8000178 32 $(printf '0x%08X' $((G | 0x1)))
 # 12-01 实锤：DIVISOR1[25:20] 是二级级联分频，启动后残留为 2 → 旧掩码 0xFFFFC03F 保留它，
 # 结果 FCLK0 = IO_PLL 1000MHz/10/2 = 50MHz（全部拍数账被放大 2×）。必须同时清 DIVISOR1 并置 1。
-C=$($DM 0xF8000170 32); $DM 0xF8000170 32 $(printf '0x%08X' $(( (C & 0xFC0FC03F) | 0x00100A00 )))
+C=$($DM 0xF8000170 32); $DM 0xF8000170 32 $(printf '0x%08X' $(( (C & 0xFC0FC03F) | 0x00100000 | (${FCLK_DIV:-10} << 8) )))
 G2=$($DM 0xF8000178 32); $DM 0xF8000178 32 $(printf '0x%08X' $((G2 & 0xFFFFFFFE)))
 echo "FCLK0 rb: $($DM 0xF8000170 32)"
 echo "== LVL 0xF =="; $DM 0xF8000900 32 0xF; echo "LVL rb: $($DM 0xF8000900 32)"
