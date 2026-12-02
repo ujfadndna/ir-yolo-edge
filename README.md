@@ -1,4 +1,4 @@
-# ir-yolo-edge：跑在 FPGA 上的红外目标检测
+# ir-yolo-edge：FPGA红外目标检测
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Vivado / Vitis HLS 2020.2](https://img.shields.io/badge/Vivado%20%2F%20HLS-2020.2-8A2BE2)](https://www.amd.com/en/products/software/adaptive-socs-and-fpga/vivado.html)
@@ -14,7 +14,7 @@
 
 *实时演示：整网 65 层卷积在 PL 上跑（125 MHz），红外相机 256×192 → 320×320，行人经过全程检出（置信度 0.6–0.9）。每帧 230 ms、4.35 FPS，GIF 为真实速度（未加速），原始 200 帧全尺寸版见 `docs/results/demo_person_pl_full.gif`（本机）。*
 
-## 这个项目解决什么问题
+## 项目背景
 
 夜间安防有两件事很难同时满足：**看得见**（红外才行）和**跑得动**（要在摄像头旁边实时出结果）。
 传统做法要么把视频传回服务器——带宽贵、延迟大、隐私敏感；要么上一块 GPU——功耗和成本对一台摄像头来说太奢侈。
@@ -71,14 +71,14 @@
 4. **一颗 DSP 干两颗的活**：DSP48E1 内打包两组 INT8 乘法，把 MAC 资源直接砍半。
 5. **找到真瓶颈**：ARM 侧胶水卡在逐 lane 浮点除法（VDIV）上而不是访存上，换成 Dekker 拆分倒数后胶水提速 20%，输出逐位不变。
 
-## 我们没做到的（诚实清单）
+## 待工清单
 
 - 4.89 FPS 离 25 FPS 实时还有距离。剩余大头是 ARM 胶水（已列为下一轮"胶水算子上 PL"的优化对象，见 `docs/next_round_optimizations.md`）。
 - 128 路并行方案因时序裕量不足放弃，锁定 64 路。
 - 3 MB 权重放不进 0.6 MB 片上 BRAM（物理不可行），走 DDR 流式，访存仍是优化空间。
 - mAP 口径为 300 张评估子集，非完整测试集。
 
-## 自己跑一遍
+## Do it yourseld
 
 ```bash
 # 1. 量化导出（生成权重表与硬件参数）
