@@ -13,7 +13,8 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                  int cin, int cout, int hin, int win, int hout, int wout,
                  int k, int stride, int pad, int oc_tiles,
                  int has_silu, int zp_in, int zp_mid, int zp_out,
-                 int w_off, int p_off);
+                 int w_off, int p_off,
+                 int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo);
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -37,7 +38,7 @@ int main() {
             fread(wp.data(), 32, nw_wp, f) != (size_t)nw_wp ||
             fread(exp.data(), 32, nw_out, f) != (size_t)nw_out) { printf("TRUNC_DATA %u\n", i); return 1; }
         conv_engine(in.data(), wp.data(), out.data(), acc_scr.data(), acc_mode,
-                    cin, cout, hin, win, hout, wout, k, stride, pad, tiles, silu, zi, zm, zo, 0, p_off);
+                    cin, cout, hin, win, hout, wout, k, stride, pad, tiles, silu, zi, zm, zo, 0, p_off, 0, 0, 0, 0, 0, 0, 0, 0);
         int err = 0, first = -1, elems;
         if (acc_mode == 1) {
             // out 不写；比 acc 暂存区（256 位字，每字 8 lane 的 int32）

@@ -355,31 +355,37 @@ def main():
             qs, shs = zip(*[quantize_multiplier(float(v)) for v in mult])
             pad_c = (cout + LANES - 1) // LANES * LANES
             oc_tiles = pad_c // LANES
-            # 分段行布局：每 tile 独立段（段宽 = LANES 对齐到 32B = 64B，段尾零填充；
-            # LANES=48 非 32 倍数，引擎按字载入需要段起点 32B 对齐）。
-            # 引擎按 (kk*oc_tiles + t)*wj + j 寻址（wj = pcw/32 = 2），与此布局一一对应。
-            pcw = (LANES + 31) // 32 * 32
-            wstride_w = oc_tiles * pcw
-            wpad = np.zeros((wstride_w, K), dtype=np.int8)
-            for t in range(oc_tiles):
-                wlo = t * LANES
-                nv = min(LANES, cout - wlo)
-                wpad[t * pcw : t * pcw + nv] = wflat[wlo : wlo + nv]
+            # M3（12-02）k 组打包布局：每 tile 块 = [kg][LANES][4B]，一个 32 位字装同一 lane 的 4 个连续 k
+            #（引擎按 256 位字 = 8 lane×4B 装载，一次写 8 个 bank；MAC 环每拍取 4 个 k → KP=4）。
+            # k 组定义（引擎的两条数据通路不同）：k=1 → k = 4·kg + j（连续 ic，输入按 ic&3 分 4 bank）；
+            # k=3 → kg = ic·3 + r（r=行）、tap = 3r + j（每 ic 平面 3 组 = 3 行，每组 3 真 + 1 无效，无效位权重置 0，
+            # 引擎用 xu=0 谓词，乘积恒 0，不进 Σx' 与 Σw'）。3×3 同 ic 平面的 tap 落同一 bank（2 口），每拍只能读 2 个行字 → 每行 3 tap 一拍。权重偏置 w'=w+128 由引擎装载时加，这里仍存有符号 int8。
+            # 比字节布局多 ~33%（3×3 的 12 槽装 9 tap），3.09MB→~3.6MB，DDR 流量预算内。
+            if k == 1:
+                KG = (K + 3) // 4
+                kk_of = lambda kg, j: 4 * kg + j
+            else:
+                KG = cin * 3
+                kk_of = lambda kg, j: (kg // 3) * 9 + 3 * (kg % 3) + j if j < 3 else -1   # 每行一组：tap 3g..3g+2，j=3 无效
+            pcw = LANES * 4
+            wstride_w = KG * pcw
+            blk = np.zeros((KG, pad_c, 4), dtype=np.int8)      # 全 tile 合并：[kg, oc(pad_c = oc_tiles·LANES), 4]
+            for kg in range(KG):
+                for j in range(4):
+                    kk = kk_of(kg, j)
+                    if 0 <= kk < K:
+                        blk[kg, :cout, j] = wflat[:cout, kk]
             # 拆分：K 超过引擎的 K_MAX（2048）时把 cin 对半拆成两次调用 + int32 部分和。
-            # 只有 2 个 cin=256 3x3 头层（K=2304）命中。W 一次追加（k-major 连续，
-            # 前半 = 调用 A，后半 = 调用 B）；参数块只在第二次调用用到 requant。
+            # 只有 2 个 cin=256 3x3 头层（K=2304）命中。参数块只在第二次调用用到 requant。
             ENG_K_MAX = 2048
             nrec = 2 if K > ENG_K_MAX else 1
             cin1 = (cin + 1) // 2
-            # DDR 布局 k-major：一个 256 位字装 32 个 oc 的同一个 k。
-            # 引擎载入时按字写 32 个不同 bank，地址只有乘加、没有运行时除法（除法会毁掉 II=1）。
-            # 12-02 F1：tile-major 布局 [t][k][pcw]——每 tile 的 K*wj 个字连续，引擎一次长突发装载
-            #（原 k-major [k][oc_tiles*pcw] 使每 tile 每次只读 2 字碎片，板测 NNLS 36 拍/字）。
-            # wstride 字段仍 = oc_tiles*pcw（本层权重总字节 = K*wstride 不变），消费者按 tile 块 t*K*pcw 取。
-            wt_tm = np.stack([wpad.T[:, t * pcw:(t + 1) * pcw] for t in range(oc_tiles)], 0)   # [t, K, pcw]
+            # 12-02 F1/M3：tile-major [t][kg][LANES][4]——每 tile 块连续，引擎一次长突发装载；
+            # wstride = 每 tile 字节数（KG·256）；消费者按 tile 块 t·wstride 取。
+            wt_tm = np.stack([blk[:, t * LANES:(t + 1) * LANES, :] for t in range(oc_tiles)], 0)   # [t, KG, LANES, 4]
             W.append(wt_tm.reshape(-1))
             woff.append(cursor_w)
-            cursor_w += wpad.size
+            cursor_w += wt_tm.size
             pad_arr = lambda a, v: np.concatenate([np.asarray(a), np.full(pad_c - cout, v, dtype=np.asarray(a).dtype)])
             BIAS.append(pad_arr(bias_eff, 0))
             Q31.append(pad_arr(np.array(qs, dtype=np.int64), 0))
@@ -399,12 +405,12 @@ def main():
                     cin=cin_r, cout=cout, hin=hin, win=win, hout=hout, wout=wout,
                     k=k, stride=stride, pad=pad,
                     K=cin_r * k * k, oc_tiles=pad_c // LANES,
-                    wstride=wstride_w, pcw=pcw,
+                    wstride=wstride_w, pcw=pcw, kg=KG,
                     p_off=po,
                     src_ch_off=0 if r_i == 0 else cin1,
                     acc_mode=0 if nrec == 1 else (1 if r_i == 0 else 2),
                     acc_key=n.name if nrec > 1 else None,
-                    w_off=woff[-1] + (r_i * cin1 * k * k * wstride_w if r_i else 0),
+                    w_off=woff[-1] + (r_i * (cin1 * 3) * pcw if r_i else 0),   # M3：第二次调用从 k 组 (cin1·3) 起（k=3 每组 4 tap）
                     s_in=s_in, z_in=z_in, s_mid=s_mid, z_mid=z_mid,
                     s_out=scale[out_t], z_out=zp[out_t],
                     in_addr=arena[src], out_addr=arena[out_t],
@@ -426,11 +432,20 @@ def main():
             p_off_cursor += pad_c
         elif op == "Add":
             a, bb, out = n.input[0], n.input[1], n.output[0]
+            # M4c（12-02）：add 上 PL——整数口径 golden（与引擎 mode=1 逐位一致）：
+            #   acc = ((a−za)·Ma + (b−zb)·Mb) << ls；out = rint_half_away(acc / 2^31) + zo
+            #   Ma = round(sa/so·2^31/2^ls)，ls 使 max(sa,sb)/so ≤ 1（乘子装进 int32）；相对精度 2^-31。
+            sa_, sb_, so_ = scale[a], scale[bb], scale[out]
+            ma_, mb_ = sa_ / so_, sb_ / so_
+            ls_ = 0
+            while max(ma_, mb_) * 2.0 ** (-ls_) >= 1.0: ls_ += 1
+            M = float(1 << 31) / (1 << ls_)
+            ma_i = min(int(round(ma_ * M)), (1 << 31) - 1); mb_i = min(int(round(mb_ * M)), (1 << 31) - 1)
             layer_ops.append(dict(op="add", a=a, b=bb, out=out, name=n.name,
                                   a_addr=arena[a], b_addr=arena[bb], out_addr=arena[out],
                                   n=shape(out)[1] * shape(out)[2] * shape(out)[3],
-                                  sa=scale[a], za=zp[a], sb=scale[bb], zb=zp[bb],
-                                  so=scale[out], zo=zp[out]))
+                                  sa=sa_, za=zp[a], sb=sb_, zb=zp[bb], so=so_, zo=zp[out],
+                                  engine=1, ma=ma_i, mb=mb_i, ls=ls_))
         elif op == "MaxPool":
             src, out = n.input[0], n.output[0]
             layer_ops.append(dict(op="maxpool", src=src, out=out, name=n.name,

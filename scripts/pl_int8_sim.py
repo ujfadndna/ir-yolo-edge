@@ -78,11 +78,16 @@ class PlSim:
         # 所有部分和都是 |·| ≤ K*127*128 < 2^53 的整数，float64 可精确表示，已对拍验证。
         cols = win.transpose(0, 3, 4, 1, 2).reshape(cin * k * k, -1).astype(np.float64)
         outv = self.view(p["out"])
-        # 12-02 F1：tile-major 布局——tile 块起点 = w_off + tile*K*pcw，块内 [K, pcw]（段首 LANES 个真实通道）。
-        pcw = p["wstride"] // p["oc_tiles"]
+        # 12-02 M3：k 组 32 位布局——tile 块 = [KG][LANES][4]，字 = 同一 lane 的 4 个连续 k（见导出器 kk_of）。
+        K = p["K"]; KG = p["kg"]; lanes = self.lanes
+        if p["k"] == 1:
+            kg_of = np.arange(K) >> 2; j_of = np.arange(K) & 3
+        else:
+            ic, tap = np.divmod(np.arange(K), 9); kg_of = ic * 3 + tap // 3; j_of = tap % 3   # 每行一组（3 真 + 1 无效）
         for tile in range(p["oc_tiles"]):
-            base = p["w_off"] + tile * p["K"] * pcw
-            wt = self.w[base:base + p["K"] * pcw].reshape(p["K"], pcw)[:, : self.lanes].T.astype(np.float64)
+            base = p["w_off"] + tile * p["wstride"]
+            blk = self.w[base:base + p["wstride"]].reshape(KG, lanes, 4)
+            wt = blk[kg_of[:, None], np.arange(lanes)[None, :], j_of[:, None]].T.astype(np.float64)   # [lanes, K]
             acc = (wt @ cols).astype(np.int32)
             if keep_acc:
                 self.last_acc[(op["param"], tile)] = acc.copy()
@@ -104,9 +109,16 @@ class PlSim:
             outv[oc0:oc0 + n] = v[:, :n].T.reshape(n, p["hout"], p["wout"])
 
     def _add(self, op, keep_acc):
-        a = (self.view(op["a"]).astype(np.float32) - op["za"]) * op["sa"]
-        b = (self.view(op["b"]).astype(np.float32) - op["zb"]) * op["sb"]
-        self.view(op["out"])[:] = np.clip(np.round((a + b) / op["so"]) + op["zo"], -128, 127).astype(np.int8)
+        # M4c：与引擎 mode=1 逐位一致的整数 add（见导出器 Add 分支注释）；精度 2^-31，优于 float32 路径
+        a = self.view(op["a"]).astype(np.int64) - op["za"]
+        b = self.view(op["b"]).astype(np.int64) - op["zb"]
+        acc = (a * op["ma"] + b * op["mb"]) << op["ls"]
+        # 与 pl_requant 同形：num = acc + nudge（≥0: +2^30；<0: +1−2^30），|num| >> 31 向零截移，按 num 符号取反
+        num = acc + np.where(acc >= 0, 1 << 30, 1 - (1 << 30))
+        neg = num < 0
+        mag = np.where(neg, -num, num) >> 31
+        r = np.where(neg, -mag, mag) + op["zo"]
+        self.view(op["out"])[:] = np.clip(r, -128, 127).astype(np.int8)
 
     def _concat(self, op, keep_acc):
         out = self.view(op["out"])

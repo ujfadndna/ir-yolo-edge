@@ -22,12 +22,17 @@ class Snap(PlSim):
 s = Snap()
 
 def W_of(p):
-    pcw = int(p["wstride"]) // int(p["oc_tiles"]); K = int(p["K"]); lanes = int(sim.lanes)
+    import numpy as np
+    K = int(p["K"]); KG = int(p["kg"]); lanes = int(sim.lanes); ws = int(p["wstride"])
+    kk = np.arange(K)
+    if int(p["k"]) == 1: kg_of, j_of = kk >> 2, kk & 3
+    else:
+        ic, tap = np.divmod(kk, 9); kg_of = ic * 3 + tap // 3; j_of = tap % 3
     tiles = []
     for t in range(int(p["oc_tiles"])):
         n = min(lanes, int(p["cout"]) - t * lanes)
-        base = int(p["w_off"]) + t * K * pcw                       # F1 tile-major 布局
-        wt = sim.w[base:base + K * pcw].reshape(K, pcw)[:, :n].T
+        blk = sim.w[int(p["w_off"]) + t * ws: int(p["w_off"]) + (t + 1) * ws].reshape(KG, lanes, 4)   # M3 布局
+        wt = blk[kg_of[:, None], np.arange(n)[None, :], j_of[:, None]].T
         tiles.append(wt.reshape(n, int(p["cin"]), int(p["k"]), int(p["k"])))
     return np.concatenate(tiles, 0).astype(np.int8)
 

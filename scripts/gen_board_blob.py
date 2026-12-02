@@ -43,8 +43,10 @@ def main():
             p = t["convs"][op["param"]]
             ops.append(struct.pack("<iI", 0, op["param"]))
         elif k == "add":
+            # M4c：尾部追加 engine/ma/mb/ls（整数 PL add 参数，引擎 mode=1）
             ops.append(struct.pack("<i3i6f", 1, tid[op["a"]], tid[op["b"]], tid[op["out"]],
-                                   op["sa"], op["za"], op["sb"], op["zb"], op["so"], op["zo"]))
+                                   op["sa"], op["za"], op["sb"], op["zb"], op["so"], op["zo"])
+                        + struct.pack("<4i", op.get("engine", 0), op.get("ma", 0), op.get("mb", 0), op.get("ls", 0)))
         elif k == "concat":
             body = struct.pack("<i4i", 2, tid[op["out"]], op["c"], op["h"], op["w"])
             body += struct.pack("<i", len(op["parts"]))

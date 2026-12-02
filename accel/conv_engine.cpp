@@ -1,46 +1,33 @@
-// 通用 int8 卷积引擎（全量 PL 加速器的计算核心）。泛化 accel/conv1x1.cpp 的 v8 胜者模式：
-// oc 空间展开共享输入 + K 流水 II=1（UG1399 高效 MAC），块读块写推断 m_axi 突发。
+// 通用 int8 卷积引擎（全量 PL 加速器的计算核心）——M3 版（12-02）：固定网格 64 lane × KP 双乘。
 //
-// 布局 NCHW，**行 stride 对齐 32 字节**：引擎按 256 位字访存，行起点与平面起点都必须字对齐。
-// 只对平面对齐不够——win=80 时第 1 行起点 80 不是 32 的倍数，整行会错位。
-// 1x1：按行块处理。输入整块 ≤ IN_MAX 时一次连续读入（长突发），否则每通道读整块行（连续）。
-// 3x3：4 行循环缓冲，槽位 = iy&3，只在槽里没有该行时读 DDR → s=1/s=2 都是 1× 输入流量。
-//      已核对所有 3x3 层 cin*align32(win) ≤ 8192，故 4 槽只要 32KB。
-//      K 循环写成 ic/ky/kx 三重嵌套而非扁平索引，避免运行时除以 9/3 毁掉 II=1。
-// requant 按 8 路串行排出：64 路全展开的 32×32 乘法会再吃 128+ DSP 直接爆预算。
-// SiLU 折进排出阶段过 256 项 LUT，不单独跑一遍激活。
-// C1 DSP 节食（12-02）：实现后分层报告实锤 192 个 DSP 里只有 48 个在做卷积——其余是 FSM 的
-// 索引乘法（ic*STin、oy*RSi、goc*ST …）被 Vivado 吸进 DSP48。现全部改为随计数器同步的增量
-// 寄存器（像素级：oy*RSi/oy*stride/ox*stride 随 F2 的 oy/ox 计数器同步 +=；块级/tile 级同理），
-// 每层一次的常量乘法绑定 fabric（latency 3，每层多 ~30 拍可忽略）。功能逐位不变（csim 65 层门）。
+// 数据通路（M3，模型 scripts/EngineSweep.py 预测 conv 311→~150ms@100MHz）：
+//  · MAC 阵列 = 4 个 k 槽 × 32 个 lane 对 = 128 个 24×8 乘法（DSP48E1，双乘打包：A=w'_hi·2^16+w'_lo，B=x'），
+//    每 DSP 两个 int8 积；累加走 fabric 32b 加法树（原型 accel/mac_pack_proto.cpp 穷举 0 错、DSP=N/2、II=1）。
+//  · 权重：每 lane 32 位字 = 4 个连续 k（k 组）。k 组定义（导出器 kk_of）：k=1 → 4 个连续 ic；
+//    k=3 → 每 ic 平面按行分 3 组（3 真 tap + 1 无效），无效位权重 0 且引擎 xu=0 谓词。
+//  · 输入 lb 按 ic&3 分 4 bank：1×1 的 4 个连续 ic 落 4 个不同 bank（4 读/拍 → KP=4，cin/4 拍/像素）；
+//    3×3 同 ic 平面的 tap 落同一 bank（2 口）→ 每拍读 2 个行字算 3 个 tap（每 ic 每像素 3 拍，9cin/3）。
+//  · 排水 RQ=8：64/8=8 组 × ~13 拍 ≈ 20 拍/像素。
+// 布局/约定沿用：NCHW、行 stride 对齐 32B、tile-major 权重块、acc_buf 部分和拆分、SiLU 查表。
 #include <ap_int.h>
 #include "pl_requant.h"
 
 #define LANES 64
-// 12-02 C2：回到 64 路。第 11 轮降 48 的三重高压（DSP 94%/BRAM 88%/LUT 81%）里，DSP 那一重
-// 经 C1 分层报告实锤有 ~96 个是 FSM 索引乘法（已节食）；模型：64 路 MAC 地板 310→199ms（−110），
-// 96 路只再省 3ms 却超 BRAM（163/140），64 是本网络通道分布（cout∈{16,32,64,128,256}）的甜点。
-// AR #66314：>80% LUT 极难布线——LUT 预算是本版能否布通的真门槛（模型 Phase 1 判定）。
-// 代价历史：48 路时 L0 预算 65% 效率 ≈ 325ms + 胶水 ≈ 400ms < 450ms 门。
-// 注意 LANES=64 时 pcw=64、wj=2（与 48 路时填充到 64B 一致），权重载入守护 lane<LANES 恒真。
-// K_MAX=2048：w 每银行 2048 字节恰好是 BRAM18 的 2K×9 模式，仍 1 片（2304 会溢出到 2 片，
-// 实测多吃 64 片 BRAM18 直接超预算）。cin=256 的 3x3 层（2 个检测头，K=2304）由导出器
-// 拆成两次 cin=128 调用 + int32 部分和（acc_mode 1=写部分和 2=读回累加），经 acc_buf 走 DDR。
-#define K_MAX 2048
+#define KP 4
+#define K_MAX 2048                 // 每 lane 权重字节数上限 → 32 位字 K_MAX/KP = 512（BRAM18 512×36）
 #define IN_MAX 57344
-#define PB_MAX 192   // 必须 ≥ 最大 wout(160)：3x3 按整行处理，块不对齐行边界会写错位
-#define RQ 4   // 12-02 C3：2→4。排水组数 LANES/RQ：48/2=24 组→64/4=16 组，每像素排水 35→~28 拍；
-               // 代价 4 组 requant 乘法核（+4 DSP，C1 释放的预算内）。第 7 轮历史：64 路 RQ=4 时 LUT 42K 可布。
+#define PB_MAX 192
+#define RQ 4   // M3：8→4——8 份 requant 的 64 位乘法核吃 ~96 DSP（224+96 超 220），4 份排水 64/4+12=28 拍/像素（+8 拍 ≈ 0.8ms）
 #define CW_MAX 8192
-// out_buf 行对齐打包字的最坏块字数：19 行 × 4 字 = 76（wout=10 的 1x1 层），取 80 覆盖
 #define OW_MAX 80
+#define LB_BANKS 4
+#define LBW (IN_MAX / 32 / LB_BANKS)        // 每 bank 448 个 256 位字
+#define SLOT_W (CW_MAX / 32 / LB_BANKS)     // 3x3 环缓冲每 slot 每 bank 64 字
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
 
-// C1：每层一次的 32×32 常量乘法用 32 拍移位加（II=1，三个 1 拍递归），零 DSP、零时序风险；
-// 操作数全为引擎内几何量（非负且 < 2^31）。非内联 → HLS 默认共享为单实例，10 处调用 × 34 拍 ≈ 0.2ms/帧。
-// （BIND_OP impl=fabric latency=3 在 2020.2 被忽略——HLS 做成单拍 LUT 乘法 10.4ns 超预算，实测放弃。）
+// C1：每层一次的 32×32 常量乘法用 32 拍移位加（II=1），零 DSP、零时序风险；非内联 → 单实例共享。
 static unsigned mul32u(unsigned a, unsigned b) {
 #pragma HLS INLINE off
     unsigned r = 0;
@@ -52,14 +39,18 @@ static unsigned mul32u(unsigned a, unsigned b) {
     return r;
 }
 
+// M4c（12-02）elementwise add 模式：mode=1 时 in=a（gmem0）、wp=b（gmem1）、out=gmem2，流式处理 nwords 个
+// 256 位字（32 元素/字）：acc64 = (a−za)·Ma + (b−zb)·Mb，out = rint_t0((acc64<<ls)/2^31) + zo（gemmlowp 同款舍入）。
+// Ma/Mb = round((sa|sb)/so · 2^31/K)，K = 2^ls 吸收 sa/so ≥ 1 的量级；64 位整数路径零 requant DSP。
+// 模拟器 _add 用同一公式作 golden；精度 2^-31 相对，优于 ARM 的 float32 路径。
 void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                  ap_uint<256>* acc_buf, int acc_mode,
                  int cin, int cout, int hin, int win, int hout, int wout,
                  int k, int stride, int pad, int oc_tiles,
                  int has_silu, int zp_in, int zp_mid, int zp_out,
-                 int w_off, int p_off) {
+                 int w_off, int p_off,
+                 int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo) {
 #pragma HLS INTERFACE m_axi port=in  offset=slave bundle=gmem0 depth=3328 num_read_outstanding=8 max_read_burst_length=64
-// acc_buf 与 in 共 bundle：同一 bundle 的端口适配器参数必须完全一致（HLS 214-215），否则 csynth 拒绝
 #pragma HLS INTERFACE m_axi port=acc_buf offset=slave bundle=gmem0 depth=1600 num_read_outstanding=8 max_read_burst_length=64
 #pragma HLS INTERFACE m_axi port=wp  offset=slave bundle=gmem1 depth=4608 num_read_outstanding=8 max_read_burst_length=64
 #pragma HLS INTERFACE m_axi port=out offset=slave bundle=gmem2 depth=13312 num_write_outstanding=8 max_write_burst_length=64
@@ -84,16 +75,74 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS INTERFACE s_axilite port=zp_out   bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=w_off    bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=p_off    bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=mode   bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=nwords bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=za     bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=zb     bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=Ma     bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=Mb     bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=ls     bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=zo     bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=return   bundle=ctrl
-    ap_int<8> w[LANES][K_MAX];
+    // ---- M4c：elementwise add（mode=1）。a/b 行主序 int8 张量同形（rs 对齐 32B），每字 32 元素。
+    // a 走 gmem0（in 基址寄存器 = a 地址）、b 走 gmem1（wp 基址 = b 地址）、out 走 gmem2——驱动按算子写基址即可。
+    // 独立 64 位整数路径，不碰 w/lb/acc；每字 8 组 × 4 元素。
+    if (mode == 1) {
+        // 每字 2 次 256 位读（长突发）、8 拍 × 4 元素（流水 II=1，排水级同款粒度）：
+        // 32 元素全展开会让 64 个 9×32 乘法走 LUT（+31K LUT，II=4，12-02 实锤）。
+        // 乘子拆 16+15 位两段：9×16 / 9×15 映射 DSP48（25×18），避免 9×32 走 LUT（+28K LUT 实锤）。
+        // Ma/Mb ≥ 0（sa/so > 0）；da/db 为 9 位有符号。
+        // 两段都用 17 位有符号（主机 ap_int 探针三次实锤）：与 ap_uint 混合按无符号出结果；低段可达 0xFFFF、
+        // 高段可达 0x10000（Ma=2^30 时恰 2^14，15 位有符号上限 16383 装不下回绕成负）。9×17 仍在 DSP48E1 的 25×18 口内。
+        const ap_int<17> Ma_lo = (ap_int<17>)(Ma & 0xFFFF), Mb_lo = (ap_int<17>)(Mb & 0xFFFF);
+        const ap_int<17> Ma_hi = (ap_int<17>)((Ma >> 16) & 0x1FFFF), Mb_hi = (ap_int<17>)((Mb >> 16) & 0x1FFFF);
+        for (int i = 0; i < nwords; i++) {
+            ap_uint<256> wa = in[i];
+            ap_uint<256> wb = wp[i];
+            ap_uint<256> ow = 0;
+            for (int g = 0; g < 8; g++) {
+#pragma HLS PIPELINE II=1
+                ap_uint<32> ow32;
+                for (int u = 0; u < 4; u++) {
+#pragma HLS UNROLL
+                    const int e = g * 4 + u;
+                    const ap_int<9> da = (ap_int<9>)((ap_int<8>)wa.range(e * 8 + 7, e * 8)) - (ap_int<9>)za;
+                    const ap_int<9> db = (ap_int<9>)((ap_int<8>)wb.range(e * 8 + 7, e * 8)) - (ap_int<9>)zb;
+                    ap_int<64> pa = (ap_int<64>)(da * Ma_lo) + ((ap_int<64>)(da * Ma_hi) << 16);
+                    ap_int<64> pb = (ap_int<64>)(db * Mb_lo) + ((ap_int<64>)(db * Mb_hi) << 16);
+                    ap_int<64> acc = (pa + pb) << ls;
+                    // gemmlowp 舍入，与 pl_requant 逐位同形：num = acc + (acc≥0 ? 2^30 : 1−2^30)，
+                    // 然后 |num| >> 31 向零截移（算术右移在负数整倍数处差 1，csim 36845 错实锤），再按 num 符号取反。
+                    const ap_int<64> num = acc + ((acc >= 0) ? ap_int<64>(1 << 30) : ap_int<64>(1 - (1 << 30)));
+                    const bool neg = num < 0;
+                    ap_int<64> mag = neg ? (ap_int<64>)(-num) : num;
+                    mag >>= 31;
+                    ap_int<32> r = (ap_int<32>)(neg ? (ap_int<64>)(-mag) : mag) + zo;
+                    if (r > 127) r = 127;
+                    if (r < -128) r = -128;
+                    ow32.range(u * 8 + 7, u * 8) = (ap_uint<8>)r;
+                }
+                ow = (ow >> 32) | ((ap_uint<256>)ow32 << 224);   // 移位寄存器：g=0 落最低 32 位
+            }
+            for (int j = 0; j < 4; j++) {
+#pragma HLS UNROLL
+                out[(i << 2) + j] = ow.range(j * 64 + 63, j * 64);   // 行主序连续：32 元素 → 4 个 64 位字
+            }
+        }
+        return;
+    }
+    // 权重：每 lane 一个 32 位字宽 BRAM（512×32），4 个连续 k 打包；存无符号偏置 w' = w + 128
+    ap_uint<32> w[LANES][K_MAX / KP];
 #pragma HLS ARRAY_PARTITION variable=w complete dim=1
 #pragma HLS BIND_STORAGE variable=w type=ram_2p impl=bram
-    ap_uint<256> lb[IN_MAX / 32];
+    int swp[8][8];      // Σ_k w'[oc][k]（只累有效 k）；[字内 lane 组 i&7][b]：b 展开为常量下标 → 写 mux 只有 8:1
+                        //（一维 swp[(i&7)*8+b] 让 HLS 建 64:1 mux 树，45.9ns 关键路径，12-02 实锤）
+    int ccorr[LANES];   // 16384·K − 128·swp[oc]
+#pragma HLS ARRAY_PARTITION variable=swp complete dim=0
+#pragma HLS ARRAY_PARTITION variable=ccorr complete
+    ap_uint<256> lb[LB_BANKS][LBW];
+#pragma HLS ARRAY_PARTITION variable=lb complete dim=1
 #pragma HLS BIND_STORAGE variable=lb type=ram_2p impl=bram
-    // 行对齐打包字：每行按 RSo/8 补齐到字边界，写回循环恰好单字读出（无拼接、无双读），
-    // 每 bank 相位分离后恰 2 端口（排出 1R+1W、写回 1R）→ 单份存储。
-    // 上一版 emit 拼接读第二字使端口需求=3，HLS 复制 2 份且每份 BRAM36 → 4 片/bank 爆 BRAM。
-    // 最坏块 19 行 × 4 字 = 76 字 < OW_MAX，64 位宽下每 bank 仍 1 片 BRAM18。
     ap_uint<64> out_buf[LANES][OW_MAX];
 #pragma HLS ARRAY_PARTITION variable=out_buf complete dim=1
 #pragma HLS BIND_STORAGE variable=out_buf type=ram_2p impl=bram
@@ -106,7 +155,6 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     int slot_tag[4];
 #pragma HLS ARRAY_PARTITION variable=slot_tag complete
 
-    // ---- 每层一次的常量：32x32 运行时乘法走 mul32u 移位加（C1），不再占 DSP48、不进关键路径。
     const int RSi = (win + 31) & ~31;
     const int RSo = (wout + 31) & ~31;
     const int P = (int)mul32u(hout, wout);
@@ -117,19 +165,32 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     const int v_den = (int)mul32u(cin, RSi);
     int rpb = imax(1, imin(PB_MAX / wout, IN_MAX / v_den));
     if (k == 3) rpb = 1;
-    const int astep_nres = (int)mul32u(rpb, RSi);   // 非驻留 1x1 的每 ic 步长（字节）
+    const int astep_nres = (int)mul32u(rpb, RSi);
     const int pblk = (int)mul32u(rpb, wout);
-    // 3x3 索引增量用的两个每层常量：iy*RSi = oy*stride*RSi + ky*RSi − pad*RSi
     const int padRSi = (int)mul32u(pad, RSi);
     const int sRSi = (int)mul32u(stride, RSi);
-    const int nw_row = RSi >> 5;        // 每行 256 位字数（RSi 为 32 倍数）
-    const int wrb = RSo >> 3;           // 输出行占 64 位字数
+    const int nw_row = RSi >> 5;
+    const int wrb = RSo >> 3;
+    const int plane_words = (int)mul32u(hin, nw_row);     // 驻留：每 ic 平面字数
+    const int lw = astep_nres >> 5;                       // 非驻留 1x1：每 ic 平面块字数
+    // M3：k 组数（与导出器 kg 一致）：k=1 → ceil(cin/4)；k=3 → cin·3（每 ic 平面 3 行）
+    const int KG = (k == 3) ? (cin * 3) : ((cin + KP - 1) / KP);
+    // 3x3 行基址增量用常量：iy·nw_row = oySnw + KR[ky]，oySnw = oy·stride·nw_row（行回卷 += sRn）
+    const int sRn = (int)mul32u(stride, nw_row);
+    const int padnw = padRSi >> 5;                  // pad·nw_row
+    const int KR0 = -padnw, KR1 = nw_row - padnw, KR2 = (nw_row << 1) - padnw;   // (ky − pad)·nw_row
+    const int K = (k == 3) ? (cin * 9) : cin;
 
     if (resident) {
-        int nw = bytes / 32;
-        for (int i = 0; i < nw; i++) {
+        // 按 ic 平面连续流入；平面 p → bank p&3，平面内字连续（与 in[] 同序，长突发）
+        int wsrc = 0, pbase = 0;
+        for (int p = 0; p < cin; p++) {
+            for (int idx = 0; idx < plane_words; idx++) {
 #pragma HLS PIPELINE II=1
-            lb[i] = in[i];
+                lb[p & 3][pbase + idx] = in[wsrc];
+                wsrc++;
+            }
+            if ((p & 3) == 3) pbase += plane_words;   // 每 4 个 ic 平面进一个 bank 的下一平面槽
         }
     }
     if (k == 3) {
@@ -139,44 +200,52 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
         }
     }
 
-    // tile 级增量（C1）：t*P 与 t*LANES*ST 随 tile 累加，不乘；kwbase 为 F1 tile-major 的本 tile 权重字基址
     int tP = 0;
     int tLST = 0;
     int kwbase = w_off >> 5;
-    const int cinnw = (int)mul32u(cin, nw_row);   // F4：3x3 行装填总字数 cin*nw_row（每层一次）
+    const int cinnw = (int)mul32u(cin, nw_row);
+    const int kwwords = KG * (LANES / 8);              // 每 tile 权重 256 位字数（8 lane/字）
     for (int t = 0; t < oc_tiles; t++) {
-        // 像素坐标的影子寄存器（C1）：oy*RSi / oy*RSo / oy*stride / oy*stride*RSi。
-        // 每 tile 归零（oy 每 tile 从 0 起）；tile 内跨块连续（块首 oy==oy0，块间不重置），
-        // 随像素计数器的行回卷同步 +=。
-        int oyRSi = 0, oyRSo = 0, oyS = 0, oySRSi = 0;
-        // 权重 DDR 布局（12-02 F1）：tile-major [t][k][pcw]——本 tile 的 K*wj 个 256 位字连续，
-        // 一个流水环连续读 → m_axi 推断长突发（≤64 字）；原 k-major 每 kk 只读 2 字碎片（板测 NNLS 36 拍/字）。
-        // 一个字装 32 个 oc 的同一个 k：字 i → kk = i/wj（wj=2 常量，移位），lane = (i%wj)*32 + b。
-        const int K = (k == 3) ? (cin * 9) : cin;
-        const int pad_c = oc_tiles * LANES;
-        const int pcw = (LANES + 31) & ~31;   // 每 tile 段宽 64B（与导出器 wpad 段宽一致）
-        const int wj = pcw / 32;              // 每 tile 段的字数 = 2
-        const int kwwords = K * wj;           // 本 tile 权重字数（wj 常量 → 移位）
+        int oyRSi = 0, oyRSo = 0, oyS = 0, oySRSi = 0, oySnw = 0;   // oySnw = oy·stride·nw_row（3x3 驻留行基址）
+        for (int h = 0; h < 8; h++) {
+#pragma HLS UNROLL
+            for (int b = 0; b < 8; b++) {
+#pragma HLS UNROLL
+                swp[h][b] = 0;
+            }
+        }
+        // 权重装载（M3）：每 256 位字 = 8 个 lane 的 32 位 k 组字；连续读 → 长突发；每拍写 8 个不同 bank。
+        // 有效位：k=1 → 4·kg+j < K；k=3 → j < 3（每行第 4 槽无效）。无效位不进 Σw'，MAC 时 xu=0。
         for (int i = 0; i < kwwords; i++) {
 #pragma HLS PIPELINE II=1
 #pragma HLS DEPENDENCE variable=w inter false
             ap_uint<256> word = wp[kwbase + i];
-            const int kk = i >> 1;
-            // 按奇偶显式拆 bank 半区：偶字写 bank 0..31、奇字写 bank 32..63，写地址对 i 仿射，
-            // HLS 依赖分析可证相邻迭代无依赖（原 w[(i%2)*32+b][i/2] 两下标皆随 i，被保守串行化成 II=31）。
-            if ((i & 1) == 0) {
-                for (int b = 0; b < 32; b++) {
+            const int kg = i >> 3;
+            for (int b = 0; b < 8; b++) {
 #pragma HLS UNROLL
-                    w[b][kk] = (ap_int<8>)word.range(b * 8 + 7, b * 8);
-                }
-            } else {
-                for (int b = 0; b < 32; b++) {
+                ap_uint<32> w32 = word.range(b * 32 + 31, b * 32);
+                ap_uint<32> wu;
+                int s = 0;
+                for (int j = 0; j < KP; j++) {
 #pragma HLS UNROLL
-                    if (32 + b < LANES) w[32 + b][kk] = (ap_int<8>)word.range(b * 8 + 7, b * 8);
+                    const int act = (k == 3) ? (j < 3) : ((kg * KP + j) < K);
+                    ap_uint<8> wb = act ? ap_uint<8>(w32.range(j * 8 + 7, j * 8) + 128u) : ap_uint<8>(128u);
+                    wu.range(j * 8 + 7, j * 8) = wb;
+                    if (act) s += (int)wb;
                 }
+                w[(i & 7) * 8 + b][kg] = wu;
+                swp[i & 7][b] += s;
             }
         }
         kwbase += kwwords;
+        for (int h = 0; h < 8; h++) {
+#pragma HLS UNROLL
+            for (int b = 0; b < 8; b++) {
+#pragma HLS UNROLL
+                ccorr[h * 8 + b] = 16384 * K - (swp[h][b] << 7);
+            }
+        }
+        const int pad_c = oc_tiles * LANES;
         for (int j = 0; j < LANES / 8; j++) {
 #pragma HLS PIPELINE II=1
             ap_uint<256> bw = wp[p_off / 32 + (t * LANES) / 8 + j];
@@ -192,76 +261,57 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
         if (has_silu) {
             for (int j = 0; j < 8; j++) {
 #pragma HLS PIPELINE II=1
-                ap_uint<256> lw = wp[p_off / 32 + (3 * pad_c * 4) / 32 + j];
+                ap_uint<256> lw_ = wp[p_off / 32 + (3 * pad_c * 4) / 32 + j];
                 for (int b = 0; b < 32; b++) {
 #pragma HLS UNROLL
-                    lut[j * 32 + b] = (ap_int<8>)lw.range(b * 8 + 7, b * 8);
+                    lut[j * 32 + b] = (ap_int<8>)lw_.range(b * 8 + 7, b * 8);
                 }
             }
         }
 
-        // F2: oy0/rows 改计数器维护，删 base/wout 与 (n+wout-1)/wout 两个 36 拍 sdiv。
-        // 不变量：pblk = rpb*wout ⇒ base 恒为 wout 倍数 ⇒ n = imin(rpb, hout-oy0)*wout，
-        // 故 (n+wout-1)/wout == imin(rpb, hout-oy0)（整除恒等）；块尾 oy0 += rows ⇒ oy0 == base/wout。
         int oy0 = 0;
         for (int base = 0; base < P; base += pblk) {
             const int n = imin(pblk, P - base);
             const int rows = imin(rpb, hout - oy0);
-            // 块首 oy == oy0 → 影子寄存器直接拷贝，不乘（C1）
             const int oy0RSi = oyRSi;
             const int oy0RSo = oyRSo;
             if (!resident) {
                 if (k == 1) {
-                    const int nw = (int)mul32u(rows, nw_row);   // (rows*RSi)/32，每块一次
-                    const int lw = astep_nres / 32;
-                    const int total = (int)mul32u(cin, nw);      // 本块总字数
-                    // F5（12-02）：ic 外层并入同一流水（原两层环每 ic 冲刷一次，m_axi 读时延无法重叠）。
-                    // 块内 i 计数回卷时源地址跳 (STin>>5)−nw，目的地址跳 lw−nw。
-                    int wsrc = oy0RSi / 32;   // (oy0*RSi)/32
-                    int wdst = 0;
-                    int i = 0;
+                    const int nw = (int)mul32u(rows, nw_row);
+                    const int total = (int)mul32u(cin, nw);
+                    // F5：ic 外层并入同一流水；bank = ic&3，平面块基址 (ic>>2)·lw
+                    int wsrc = oy0RSi >> 5, wdst = 0, i = 0, icn = 0, icb = 0;
                     for (int ii = 0; ii < total; ii++) {
 #pragma HLS PIPELINE II=1
-                        lb[wdst] = in[wsrc];
+                        lb[icn & 3][icb + wdst] = in[wsrc];
                         wsrc++; wdst++;
-                        if (i == nw - 1) { i = 0; wsrc += (STin >> 5) - nw; wdst += lw - nw; } else { i++; }
+                        if (i == nw - 1) { i = 0; wdst = 0; wsrc += (STin >> 5) - nw; icn++; if ((icn & 3) == 0) icb += lw; } else { i++; }
                     }
                 }
             }
-            // F2: oy/ox 随 p 增量维护（块首 ox=0, oy=oy0；ox 到 wout-1 归零并 oy+1），
-            // 删每像素 36 拍 sdiv。gp 保留给 acc_buf 寻址。
-            // C1: ox*stride 影子 oxS（块首 ox=0 ⇒ 0），与 ox 同步 += stride。
-            int oy = oy0;
-            int ox = 0;
-            int oxS = 0;
+            int oy = oy0, ox = 0, oxS = 0;
             for (int p = 0; p < n; p++) {
                 const int gp = base + p;
                 if (k == 3 && !resident) {
                     for (int ky = 0; ky < 3; ky++) {
-                        int iy = oyS + ky - pad;             // oy*stride + ky − pad（C1）
+                        int iy = oyS + ky - pad;
                         if (iy < 0 || iy >= hin) continue;
                         int slot = iy & 3;
                         if (slot_tag[slot] == iy) continue;
                         slot_tag[slot] = iy;
-                        int wsrc = (oySRSi - padRSi + ky * RSi) >> 5;   // (ic*STin + iy*RSi)/32 的 ic=0 值
-                        int dst = slot * (CW_MAX / 32);
-                        int i = 0;
-                        // F4（12-02）：ic 外层并入同一流水，行内块回卷时源跳 (STin>>5)−nw_row、目的连续
+                        // 行装填：平面 ic → bank ic&3，slot 区 slot·SLOT_W + (ic>>2)·nw_row
+                        int wsrc = (oySRSi - padRSi + ky * RSi) >> 5, dst = slot * SLOT_W, i = 0, icn = 0, icb = 0;
                         for (int ii = 0; ii < cinnw; ii++) {
 #pragma HLS PIPELINE II=1
-                            lb[dst] = in[wsrc];
+                            lb[icn & 3][icb + dst] = in[wsrc];
                             wsrc++; dst++;
-                            if (i == nw_row - 1) { i = 0; wsrc += (STin >> 5) - nw_row; } else { i++; }
+                            if (i == nw_row - 1) { i = 0; dst = slot * SLOT_W; wsrc += (STin >> 5) - nw_row; icn++; if ((icn & 3) == 0) icb += nw_row; } else { i++; }
                         }
                     }
                 }
                 ap_int<32> acc[LANES];
 #pragma HLS ARRAY_PARTITION variable=acc complete
                 if (acc_mode == 2) {
-                    // 第二次调用：读回第一次的 int32 部分和作初值（每像素 8 个 256 位字，
-                    // 8 次读 II=1；只有 2 个 10x10 小层走这条路，端口压力可忽略）。
-                    // 索引必须用全局像素号 gp：3x3 按块处理时块内 p 每块都从 0 重来，
-                    // 用 p 会反复覆写/读错暂存区前 80 个字（csim 已踩）。
                     for (int g = 0; g < LANES / 8; g++) {
 #pragma HLS PIPELINE II=1
                         ap_uint<256> pw = acc_buf[(tP + gp) * (LANES / 8) + g];
@@ -276,52 +326,87 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                         acc[oc] = 0;
                     }
                 }
-                // C1/C2：k=1 与 k=3 统一为一个 MAC 环（KH=KW = k==3?3:1），结构上保证只有 LANES 个 mac_muladd
-                //（原两分支各一份、HLS 不复用 → 96 个 DSP）。k=1 时 pad=0/stride=1 ⇒ iy=oy、ix=ox，驻留地址公式与
-                // 3×3 完全一致；非驻留 1×1 保留紧凑块布局（ic 步长 astep_nres）。ic*{STin,RSi,astep,KK} 为 flattened
-                // 流水内的 1 拍递归（在 (ky,kx)=(KH−1,KW−1) 步进）；iy*RSi = oy*stride*RSi + ky*RSi − pad*RSi 全寄存器。
-                const int KH = (k == 3) ? 3 : 1;
-                const int KW = KH;
-                const int KK = KH * KW;
-                int icST = 0;   // ic*STin（驻留）
-                int icRS = 0;   // ic*RSi（3×3 非驻留环缓冲）
-                int icAS = 0;   // ic*astep_nres（1×1 非驻留紧凑块）
-                int icW = 0;    // ic*KK（权重索引）
-                for (int ic = 0; ic < cin; ic++) {
-                    for (int ky = 0; ky < KH; ky++) {
-                        for (int kx = 0; kx < KW; kx++) {
+                int sx = 0;     // Σ x'（每像素，共享）
+                // ---- M3 统一 MAC 环：一个流水环跑 KG 个 k 组，分支只产生 xu[4]/wg，乘法阵列（KP×LANES/2=128 个
+                // 24×8 乘法）在两条通路间共享（12-02 实锤：分两个环写 → HLS 各建一套 = 224 DSP 超 220）。
+                // 1×1：k 组 g = 4 个连续 ic（bank 0..3），pb1 增量 = 平面基址，rem = 剩余有效 ic；
+                // 3×3：k 组 g = (ic, r)，计数器维护，行基址 = icpbase + oySnw + KR[r]（驻留）/ (iy&3)·SLOT_W + icnbase（环缓冲）。
+                const int is3 = (k == 3);
+                const int ixS = oxS - pad;                         // 3x3 tap 列基准 ix = ixS + kx
+                const int wcol1 = ox >> 5, by1 = (ox & 31) << 3;  // 1x1 取数位置
+                const int rb1 = (resident ? oyRSi : (oyRSi - oy0RSi)) >> 5;
+                const int wcol3 = ixS >> 5, by3 = (ixS & 31) << 3;
+                const int straddle = (ixS & 31) >= 30;
+                const ap_uint<8> zp_u = ap_uint<8>((ap_uint<8>)((ap_int<8>)zp_in) + 128u);
+                int pb1 = 0, rem = cin;            // 1x1：平面基址（增量）、剩余 ic
+                int ic = 0, r = 0, icpbase = 0, icnbase = 0;   // 3x3（oySnw 是 tile 级影子寄存器）
+                for (int g = 0; g < KG; g++) {
 #pragma HLS PIPELINE II=1
-                            int iy = oyS + ky - pad;
-                            int ix = oxS + kx - pad;
-                            ap_int<8> x = (ap_int<8>)zp_in;
-                            if (iy >= 0 && iy < hin && ix >= 0 && ix < win) {
-                                const int iyRSi = oySRSi - padRSi + ky * RSi;
-                                int idx = resident ? (icST + iyRSi + ix)
-                                                   : (k == 3 ? (((iy & 3) << 13) + icRS + ix)
-                                                             : (icAS + (oyRSi - oy0RSi) + ix));
-                                x = (ap_int<8>)lb[idx / 32].range((idx % 32) * 8 + 7, (idx % 32) * 8);
-                            }
-                            for (int oc = 0; oc < LANES; oc++) {
+                    ap_uint<8> xu[KP];
+                    int wg = g;
+                    if (!is3) {
+                        for (int j = 0; j < KP; j++) {
 #pragma HLS UNROLL
-                                acc[oc] += w[oc][icW + ky * KW + kx] * x;
-                            }
-                            if (kx == KW - 1 && ky == KH - 1) { icST += STin; icRS += RSi; icAS += astep_nres; icW += KK; }
+                            const int act = j < rem;
+                            ap_uint<8> x = act ? ap_uint<8>(lb[j][pb1 + rb1 + wcol1].range(by1 + 7, by1) + 128u) : ap_uint<8>(0);
+                            xu[j] = x;
+                            sx += (int)x;
                         }
+                    } else {
+                        const int ib = ic & 3;
+                        const int iy = oyS + r - pad;
+                        const int iny = (iy >= 0) && (iy < hin);
+                        const int rbase = resident ? (icpbase + oySnw + (r == 0 ? KR0 : (r == 1 ? KR1 : KR2)))
+                                                   : (((iy & 3) * SLOT_W) + icnbase);
+                        xu[3] = 0;
+                        if (iny) {
+                            ap_uint<256> w0 = lb[ib][rbase + wcol3];
+                            ap_uint<256> w1 = straddle ? lb[ib][rbase + wcol3 + 1] : w0;
+                            for (int j = 0; j < 3; j++) {
+#pragma HLS UNROLL
+                                const int ix = ixS + j;
+                                const int inx = (ix >= 0) && (ix < win);
+                                const int bofs = by3 + j * 8;
+                                ap_uint<8> x = (bofs < 256) ? w0.range(bofs + 7, bofs) : w1.range(bofs + 7 - 256, bofs - 256);
+                                xu[j] = inx ? ap_uint<8>(x + 128u) : zp_u;
+                            }
+                        } else {
+                            xu[0] = zp_u; xu[1] = zp_u; xu[2] = zp_u;
+                        }
+                        sx += (int)xu[0] + (int)xu[1] + (int)xu[2];
+                    }
+                    // 共享 MAC：每 lane 对一个 24×8 乘法/槽，4 槽；P 低 16/高 32 位分到两个累加器
+                    for (int d = 0; d < LANES / 2; d++) {
+#pragma HLS UNROLL
+                        ap_uint<32> wl = w[2 * d][wg], wh = w[2 * d + 1][wg];
+                        int plo = 0, phi = 0;
+                        for (int j = 0; j < KP; j++) {
+#pragma HLS UNROLL
+                            ap_uint<24> A = ((ap_uint<24>)wh.range(j * 8 + 7, j * 8) << 16) | (ap_uint<24>)wl.range(j * 8 + 7, j * 8);
+                            ap_uint<48> Pr = A * (ap_uint<18>)xu[j];
+                            plo += (int)Pr.range(15, 0);
+                            phi += (int)Pr.range(47, 16);
+                        }
+                        acc[2 * d] += plo;
+                        acc[2 * d + 1] += phi;
+                    }
+                    // 增量步进（无乘法）
+                    if (!is3) {
+                        pb1 += resident ? plane_words : lw; rem -= KP;
+                    } else {
+                        if (r == 2) { r = 0; ic = ic + 1; if ((ic & 3) == 0) { icpbase += plane_words; icnbase += nw_row; } } else { r = r + 1; }
                     }
                 }
-                // 行对齐字索引：块内行 rbl = oy − oy0，rbl*(RSo>>3) = ((oy−oy0)*RSo)>>3（C1：影子寄存器相减）
-                // DEPENDENCE inter false：j 迭代写不同 bank、p 迭代写不同字，迭代间确无依赖——
-                // 上一版缺它，HLS 对 RMW 排出保守调度成 II=2。
+                const int xcorr = sx << 7;
                 const int wi = ((oyRSo - oy0RSo) >> 3) + (ox >> 3);
                 const int by = (ox & 7) * 8;
                 if (acc_mode == 1) {
-                    // 第一次调用：不 requant，把 int32 累加值按 8 lane×32b 打包 256 位字写 DDR
                     for (int g = 0; g < LANES / 8; g++) {
 #pragma HLS PIPELINE II=1
                         ap_uint<256> pw;
                         for (int u = 0; u < 8; u++) {
 #pragma HLS UNROLL
-                            pw.range(u * 32 + 31, u * 32) = (ap_int<32>)acc[g * 8 + u];
+                            pw.range(u * 32 + 31, u * 32) = (ap_int<32>)(acc[g * 8 + u] + ccorr[g * 8 + u] - xcorr);
                         }
                         acc_buf[(tP + gp) * (LANES / 8) + g] = pw;
                     }
@@ -331,7 +416,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS DEPENDENCE variable=out_buf inter false
                     for (int u = 0; u < RQ; u++) {
 #pragma HLS UNROLL
-                        ap_int<8> c = pl_requant(acc[j + u], breg[j + u], pq[j + u], psh[j + u], zp_mid);
+                        ap_int<8> c = pl_requant(acc[j + u] + ccorr[j + u] - xcorr, breg[j + u], pq[j + u], psh[j + u], zp_mid);
                         ap_int<8> v = has_silu ? lut[(int)c + 128] : c;
                         ap_uint<64> cur = out_buf[j + u][wi];
                         cur.range(by + 7, by) = (ap_uint<8>)v;
@@ -339,28 +424,22 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                     }
                 }
                 }
-                // F2: 像素计数器步进（像素级无 continue/break，必定执行）
-                // C1: 影子寄存器同步步进——行回卷时 oy 侧 += {RSi, RSo, stride, stride*RSi}，ox 侧归零；否则 ox/oxS += stride
                 if (ox == wout - 1) {
                     ox = 0; oy = oy + 1;
-                    oxS = 0; oyS += stride; oyRSi += RSi; oyRSo += RSo; oySRSi += sRSi;
+                    oxS = 0; oyS += stride; oyRSi += RSi; oyRSo += RSo; oySRSi += sRSi; oySnw += sRn;
                 } else {
                     ox = ox + 1; oxS += stride;
                 }
             }
-            // 输出按行写：行对齐存储 → 每输出字恰一次单字读；行尾 padding 与块尾字节清零。
-            // acc_mode=1（写部分和）不写 int8 输出。
             const int nwo = RSo / 8;
             if (acc_mode != 1) {
-            int ocST = 0;      // oc*ST 增量（C1）
+            int ocST = 0;
             for (int oc = 0; oc < LANES; oc++) {
                 int goc = t * LANES + oc;
                 const int goST = tLST + ocST;
                 ocST += ST;
                 if (goc >= cout) continue;
-                int rRSo = 0;  // r*RSo 增量
-                int rw = 0;    // r*wout 增量
-                int rWRB = 0;  // r*wrb 增量
+                int rRSo = 0, rw = 0, rWRB = 0;
                 for (int r = 0; r < rows; r++) {
                     for (int i = 0; i < nwo; i++) {
 #pragma HLS PIPELINE II=1
@@ -377,9 +456,9 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                 }
             }
             }
-            oy0 += rows;   // F2: 块计数器步进（rows 见块首）
+            oy0 += rows;
         }
-        tP += P;           // C1: tile 级增量
+        tP += P;
         tLST += LANES * ST;
     }
 }
