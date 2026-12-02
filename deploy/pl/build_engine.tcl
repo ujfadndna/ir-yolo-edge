@@ -167,6 +167,22 @@ reset_run synth_1
 launch_runs synth_1 -jobs 4
 wait_on_run synth_1
 if {[get_property PROGRESS [get_runs synth_1]] ne "100%"} { puts "SYNTH_FAIL"; batch_exit 1 na }
+# 四道门②资源门（12-02，AMD RQS 阈值 + AR 66314：LUT>80% 极难布通、BRAM>80% 影响收敛）：
+# 综合后用 Vivado 真数字判（HLS 估算把加法器算成 LUT，虚高 2.5×，不能当门）。过线才 launch impl，
+# 否则在这里停下——E@125 就是在 LUT 80%/BRAM 99% 下启动了 4 小时不收敛的布线。可用 UTIL_LUT/UTIL_BRAM 放宽。
+set util_lut_max [expr {[info exists ::env(UTIL_LUT)] ? $env(UTIL_LUT) : 40000}]
+set util_bram_max [expr {[info exists ::env(UTIL_BRAM)] ? $env(UTIL_BRAM) : 80}]
+open_run synth_1 -name synth_1
+set u [report_utilization -return_string]
+set g_lut -1; set g_bram -1; set g_dsp -1
+foreach l [split $u "\n"] {
+    if {[regexp {^\| Slice LUTs\*?\s*\|\s*([0-9]+)} $l -> v]} { set g_lut $v }
+    if {[regexp {^\| Block RAM Tile\s*\|\s*([0-9]+)} $l -> v]} { set g_bram $v }
+    if {[regexp {^\| DSPs\s*\|\s*([0-9]+)} $l -> v]} { set g_dsp $v }
+}
+puts "UTIL_GATE LUT=$g_lut BRAM_TILES=$g_bram DSP=$g_dsp (limits LUT<=$util_lut_max BRAM<=$util_bram_max)"
+close_design
+if {$g_lut > $util_lut_max || $g_bram > $util_bram_max} { puts "UTIL_GATE_FAIL"; batch_exit 1 na }
 launch_runs impl_1 -to_step write_bitstream -jobs 4
 wait_on_run impl_1
 if {[get_property PROGRESS [get_runs impl_1]] ne "100%"} { puts "IMPL_FAIL"; batch_exit 1 na }
