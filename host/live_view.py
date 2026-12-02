@@ -161,6 +161,11 @@ class LiveView:
         if self.record_gif and len(self.records) < self.record_frames:
             self.records.append(img.resize((int(img.width * self.record_scale), int(img.height * self.record_scale)),
                                            Image.BILINEAR))
+            if len(self.records) == self.record_frames:
+                # 12-02：录满即落盘。原先只在关窗后 save_gif，Pillow 编码 120 帧要十几秒，进程若先被收掉就留下 0 字节文件。
+                self.save_gif()
+                print(f"GIF_SAVED {self.record_gif} frames={len(self.records)}", flush=True)
+                self.record_gif = ""
 
     def step(self, timeout=10):
         """取下一帧并渲染；队列在 timeout 内为空则抛 queue.Empty。"""
